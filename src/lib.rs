@@ -20,6 +20,7 @@ pub mod install;
 pub mod links;
 pub mod live;
 pub mod mcp;
+pub mod media;
 pub mod net;
 pub mod notify;
 pub mod pace;

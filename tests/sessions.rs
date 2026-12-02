@@ -1149,3 +1149,183 @@ cat
     );
     assert_eq!(log.lines().count(), 1, "{log}");
 }
+
+/// The smallest PNG there is, as `Read` would hand it to a hook.
+const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+#[tokio::test]
+async fn an_image_the_agent_reads_should_reach_its_clients_and_go_with_the_session() {
+    use base64::Engine;
+    let dir = TestDir::new();
+    let core = Core::start(&dir).await;
+    let mut events = core.socket("/v0/events?").await;
+    assert_eq!(
+        message(&mut events, Duration::from_secs(10))
+            .await
+            .expect("the session list")["type"],
+        "sessions"
+    );
+    // The agent reads a screenshot: its hook gets the image
+    let payload = dir.0.join("read.json");
+    let input = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s1",
+        "tool_name": "Read",
+        "tool_use_id": "t1",
+        "tool_input": { "file_path": "/tmp/shots/home.png" },
+        "tool_response": { "type": "image", "file": { "base64": PIXEL_PNG, "type": "image/png" } },
+    });
+    std::fs::write(&payload, input.to_string()).expect("payload");
+    let script = format!(
+        "sleep 0.5; \"$TUI_DO_CORE_EXE\" hook < {0}; \"$TUI_DO_CORE_EXE\" hook < {0}; cat",
+        payload.display()
+    );
+    core.spawn_claude("shots", &script).await;
+
+    let mut announced = None;
+    while let Some(event) = message(&mut events, Duration::from_secs(10)).await {
+        if event["type"] == "sessionMedia" {
+            announced = Some(event);
+            break;
+        }
+    }
+    let announced = announced.expect("told about the image");
+    assert_eq!(announced["id"], "shots");
+    let item = announced["media"].clone();
+    assert_eq!(item["kind"], "seen");
+    assert_eq!(item["tool"], "Read");
+    assert_eq!(item["source"], "/tmp/shots/home.png");
+    assert_eq!(item["type"], "image/png");
+    let name = item["name"].as_str().expect("name").to_string();
+    assert!(
+        name.starts_with("home-") && name.ends_with(".png"),
+        "{name}"
+    );
+
+    // Read twice, kept once
+    let listed = core.get("/v0/sessions/shots/media").await.expect("list");
+    assert_eq!(listed["media"], serde_json::json!([item]));
+    let image = core
+        .http
+        .get(format!("{}/v0/sessions/shots/media/{name}", core.endpoint))
+        .bearer_auth(&core.token)
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(image.status(), reqwest::StatusCode::OK);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    let bytes = image.bytes().await.expect("bytes");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PIXEL_PNG)
+        .expect("png");
+    assert_eq!(bytes.as_ref(), png.as_slice());
+    // Through the device proxy, as the phone reaches another machine's
+    let own = core.get("/v0/health").await.expect("health")["device"]["id"]
+        .as_str()
+        .expect("device id")
+        .to_string();
+    let proxied = core
+        .http
+        .get(format!(
+            "{}/v0/devices/{own}/sessions/shots/media/{name}",
+            core.endpoint
+        ))
+        .bearer_auth(&core.token)
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(proxied.status(), reqwest::StatusCode::OK);
+    let types: Vec<_> = proxied.headers().get_all("content-type").iter().collect();
+    assert_eq!(types, ["image/png"]);
+    assert!(proxied.headers().contains_key("cache-control"));
+    assert_eq!(
+        proxied.bytes().await.expect("bytes").as_ref(),
+        png.as_slice()
+    );
+    for missing in ["../token", "nothing-000000000000.png", "index.jsonl"] {
+        assert!(
+            core.get(&format!("/v0/sessions/shots/media/{missing}"))
+                .await
+                .is_none(),
+            "{missing}"
+        );
+    }
+
+    // A path from the terminal: the image the agent saw is the one it gets
+    let shown = dir.0.join("home.png");
+    std::fs::write(&shown, &png).expect("write");
+    let opened = core
+        .post(
+            "/v0/sessions/shots/media",
+            serde_json::json!({ "path": shown.display().to_string() }),
+        )
+        .await;
+    assert_eq!(opened, item);
+    // Another image is kept as opened
+    let other = dir.0.join("other.gif");
+    std::fs::write(&other, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").expect("write");
+    let opened = core
+        .post(
+            "/v0/sessions/shots/media",
+            serde_json::json!({ "path": other.display().to_string() }),
+        )
+        .await;
+    assert_eq!(opened["kind"], "opened");
+    assert_eq!(opened["type"], "image/gif");
+    assert!(opened.get("tool").is_none());
+    let client = &core;
+    let refused = |path: String| async move {
+        client
+            .http
+            .post(format!("{}/v0/sessions/shots/media", client.endpoint))
+            .bearer_auth(&client.token)
+            .json(&serde_json::json!({ "path": path }))
+            .send()
+            .await
+            .expect("post")
+            .status()
+    };
+    assert_eq!(
+        refused("home.png".into()).await,
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        refused(payload.display().to_string()).await,
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        refused(dir.0.join("gone.png").display().to_string()).await,
+        reqwest::StatusCode::NOT_FOUND
+    );
+    let listed = core.get("/v0/sessions/shots/media").await.expect("list");
+    assert_eq!(listed["media"].as_array().map(Vec::len), Some(2));
+
+    let folder = core.dir.join("claude-hooks/media/shots");
+    assert!(folder.join(&name).exists());
+    let removed = core
+        .http
+        .delete(format!("{}/v0/sessions/shots", core.endpoint))
+        .bearer_auth(&core.token)
+        .send()
+        .await
+        .expect("delete");
+    assert!(removed.status().is_success());
+    assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn a_session_id_of_dots_should_be_refused() {
+    let dir = TestDir::new();
+    let core = Core::start(&dir).await;
+    for id in [".", ".."] {
+        let res = core
+            .http
+            .post(format!("{}/v0/sessions", core.endpoint))
+            .bearer_auth(&core.token)
+            .json(&serde_json::json!({ "id": id, "argv": ["/bin/sh", "-c", "cat"] }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST, "{id}");
+    }
+}

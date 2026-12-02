@@ -6,7 +6,9 @@
 //! line, a [`Record`]. The session actor reads the log and works the
 //! session's status out of it (see `status`): exactly, not guessed from
 //! output timing, and again from the start after the core restarts. The
-//! file's status line runs `tui-do-core statusline` (see `usage`).
+//! file's status line runs `tui-do-core statusline` (see `usage`). After a
+//! tool call, the hook also keeps the images the tool showed the agent, in
+//! the session's media folder (see `media`).
 //!
 //! Codex has hooks of the same shape. It reads them from its own
 //! `hooks.json`, where [`install_codex`] puts the same command, and only
@@ -76,6 +78,8 @@ const CODEX_EVENTS: [&str; 9] = [
 pub struct Hooks {
     settings_path: PathBuf,
     state_dir: PathBuf,
+    /// Each session's images, in a folder named after it.
+    media_dir: PathBuf,
 }
 
 /// What every hook runs. The path is written out: a shell opened by an
@@ -196,15 +200,23 @@ impl Hooks {
             std::fs::write(&settings_path, content)
                 .with_context(|| format!("writing {}", settings_path.display()))?;
         }
+        let media_dir = dir.join(MEDIA_DIR);
+        crate::uploads::prune(&media_dir, crate::media::KEEP);
         Ok(Self {
             settings_path,
             state_dir,
+            media_dir,
         })
     }
 
     /// Where an agent session's state is reported.
     pub fn state_file(&self, id: &str) -> PathBuf {
         self.state_dir.join(format!("{id}.state"))
+    }
+
+    /// Where a session's images are kept (see `media`).
+    pub fn media_folder(&self, id: &str) -> PathBuf {
+        self.media_dir.join(id)
     }
 
     /// Env for an agent session, starting from a clean state file.
@@ -238,6 +250,17 @@ pub fn log_file(state_file: &Path) -> PathBuf {
     path.into()
 }
 
+/// The folder beside the state folder that holds each session's images.
+const MEDIA_DIR: &str = "media";
+
+/// Where the session a state file is for keeps its images, as
+/// [`Hooks::media_folder`] says, for a hook that only knows the state file.
+pub fn media_folder(state_file: &Path) -> Option<PathBuf> {
+    let id = state_file.file_stem()?;
+    let dir = state_file.parent()?.parent()?;
+    Some(dir.join(MEDIA_DIR).join(id))
+}
+
 /// `tui-do-core hook`: what every hook of a TUI-DO session runs, with the
 /// agent's hook input on stdin. Adds its record to the session's log.
 ///
@@ -258,8 +281,14 @@ pub fn run() {
         return;
     };
     let now = crate::workspace::dates::now_millis();
+    let state_file = Path::new(&state_file);
     if let Some(record) = Record::of_hook(&input, now) {
-        let _ = append(&log_file(Path::new(&state_file)), &record);
+        let _ = append(&log_file(state_file), &record);
+    }
+    if input["hook_event_name"] == "PostToolUse"
+        && let Some(folder) = media_folder(state_file)
+    {
+        crate::media::keep(&folder, &input, now);
     }
 }
 
@@ -342,7 +371,8 @@ pub fn append(log: &Path, record: &Record) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A session's log, read as it grows.
+/// A session's log, read as it grows. Also any other file of JSON lines
+/// that's only added to (a session's media index).
 pub struct Log {
     path: PathBuf,
     /// How far it's been read.
@@ -353,15 +383,31 @@ pub struct Log {
 
 impl Log {
     pub fn new(state_file: &Path) -> Self {
+        Self::at(log_file(state_file))
+    }
+
+    pub fn at(path: PathBuf) -> Self {
         Self {
-            path: log_file(state_file),
+            path,
             position: 0,
             partial: Vec::new(),
         }
     }
 
+    /// Take what's there now as read: only what's added from now on is new.
+    pub fn skip_to_end(&mut self) {
+        self.position = std::fs::metadata(&self.path).map_or(0, |meta| meta.len());
+        self.partial.clear();
+    }
+
     /// The records added since the last call.
     pub fn read_new(&mut self) -> Vec<Record> {
+        self.read_new_as()
+    }
+
+    /// The lines added since the last call, each read as a `T`; a line
+    /// that isn't one is skipped.
+    pub fn read_new_as<T: serde::de::DeserializeOwned>(&mut self) -> Vec<T> {
         let Ok(size) = std::fs::metadata(&self.path).map(|meta| meta.len()) else {
             return Vec::new();
         };
@@ -540,6 +586,47 @@ mod tests {
         std::fs::write(&file, "{ not json").expect("write");
         assert!(install_codex(&file, Path::new("/tui-do-core")).is_err());
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "{ not json");
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_hook_should_find_the_media_folder_the_core_keeps() {
+        let dir = std::env::temp_dir().join(format!("tui-do-hooks-{}", uuid::Uuid::new_v4()));
+        let hooks = Hooks::prepare(&dir, Path::new("/tui-do-core")).expect("hooks");
+        for id in ["task", "tui-do.assistant"] {
+            assert_eq!(
+                media_folder(&hooks.state_file(id)),
+                Some(hooks.media_folder(id)),
+                "{id}"
+            );
+        }
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_log_skipped_to_its_end_should_give_only_what_comes_after() {
+        let dir = std::env::temp_dir().join(format!("tui-do-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let path = dir.join("index.jsonl");
+        let mut log = Log::at(path.clone());
+        // Nothing there yet
+        log.skip_to_end();
+        std::fs::write(&path, "{\"n\":1}\n").expect("write");
+        let mut skipped = Log::at(path.clone());
+        skipped.skip_to_end();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        file.write_all(b"{\"n\":2}\n").expect("write");
+        let numbers = |log: &mut Log| {
+            log.read_new_as::<serde_json::Value>()
+                .into_iter()
+                .map(|v| v["n"].as_u64().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&mut log), [1, 2]);
+        assert_eq!(numbers(&mut skipped), [2]);
         std::fs::remove_dir_all(dir).expect("clean up");
     }
 

@@ -19,6 +19,7 @@ mod folders;
 mod handoff;
 mod home;
 pub(crate) mod mcp;
+mod media;
 mod notifications;
 mod scheduler;
 mod update;
@@ -118,6 +119,7 @@ pub fn router(state: AppState) -> Router {
         .merge(usage::routes())
         .merge(notifications::routes())
         .merge(mcp::routes(&state))
+        .merge(media::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), guard_writes))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
