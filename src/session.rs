@@ -198,6 +198,12 @@ pub enum Event {
         cols: u16,
         rows: u16,
     },
+    /// The session has another image (see `media`): one its agent looked at
+    /// or sent, or one opened from its terminal.
+    SessionMedia {
+        id: Arc<str>,
+        media: crate::media::Item,
+    },
     /// Workspace files changed (`tasks`, `projects`, `plans`, `daily`, `weekly`).
     WorkspaceChanged {
         areas: Vec<String>,
@@ -269,7 +275,8 @@ impl Event {
             | Event::AgentState { id, .. }
             | Event::SessionTyped { id }
             | Event::SessionQuiet { id }
-            | Event::SessionResized { id, .. } => id,
+            | Event::SessionResized { id, .. }
+            | Event::SessionMedia { id, .. } => id,
         }
     }
 }
@@ -376,12 +383,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Ids name the session's folders (uploads, media), so `.` and `..` aren't one.
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 200
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !id.chars().all(|c| c == '.')
 }
 
 /// Expand a leading `~/` to the home directory.
@@ -505,6 +514,11 @@ impl Registry {
 
     pub fn info(&self, id: &str) -> Option<SessionInfo> {
         lock(&self.sessions).get(id).map(|s| lock(&s.info).clone())
+    }
+
+    /// Where a session's images are kept (see `media`).
+    pub fn media_folder(&self, id: &str) -> PathBuf {
+        self.hooks.media_folder(id)
     }
 
     /// Start a session. A live session with the same id is kept as is; a dead
@@ -643,6 +657,9 @@ impl Registry {
 
         let reader = stream.try_clone().context("reading from the holder")?;
         let holder = spawn_holder_writer(&id, stream)?;
+        // The images it has are no news; clients ask for the list
+        let mut media = hooks::Log::at(self.hooks.media_folder(&id).join(crate::media::INDEX));
+        media.skip_to_end();
         let actor = Actor {
             id: Arc::from(id.as_str()),
             info: Arc::clone(&shared),
@@ -653,6 +670,7 @@ impl Registry {
             saved_at: Instant::now(),
             state_file: reports.state_file,
             log: reports.log,
+            media,
             hooked: reports.hooked,
             claude_file: None,
             claude_check: Instant::now(),
@@ -711,7 +729,7 @@ impl Registry {
         }
     }
 
-    /// Kill a session's process and forget the session.
+    /// Kill a session's process and forget the session and its images.
     pub fn remove(&self, id: &str) -> bool {
         let Some(session) = lock(&self.sessions).remove(id) else {
             return false;
@@ -719,6 +737,7 @@ impl Registry {
         if lock(&session.info).alive {
             let _ = session.holder.send(ToHolder::Kill);
         }
+        crate::media::remove(&self.hooks.media_folder(id));
         tracing::info!(id, "session removed");
         let _ = self
             .events
@@ -874,6 +893,8 @@ struct Actor {
     state_file: Option<PathBuf>,
     /// The session's hook log.
     log: Option<hooks::Log>,
+    /// The index of the session's images, for the ones added.
+    media: hooks::Log,
     /// The agent as its hook log tells it, once the log has something.
     hooked: Option<Agent>,
     /// Claude's own status file for the session it has open now, and the
@@ -1124,6 +1145,17 @@ impl Actor {
         self.poll_log();
         self.poll_hook_state();
         self.check_claude();
+        self.poll_media();
+    }
+
+    /// Tell the clients about the images the session got since the last look.
+    fn poll_media(&mut self) {
+        for media in self.media.read_new_as::<crate::media::Item>() {
+            let _ = self.events.send(Event::SessionMedia {
+                id: Arc::clone(&self.id),
+                media,
+            });
+        }
     }
 
     /// Take in what the agent's hooks logged since the last look.

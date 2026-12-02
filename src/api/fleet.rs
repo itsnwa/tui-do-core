@@ -426,11 +426,16 @@ async fn proxy(
     match forward.send().await {
         Ok(res) => {
             let status = res.status();
-            let content_type = res.headers().get(header::CONTENT_TYPE).cloned();
+            // What the client needs to read the body, and to keep it (images)
+            let kept: Vec<_> = [header::CONTENT_TYPE, header::CACHE_CONTROL]
+                .into_iter()
+                .filter_map(|name| Some((name.clone(), res.headers().get(name)?.clone())))
+                .collect();
             let bytes = res.bytes().await.unwrap_or_default();
             let mut response = (status, bytes).into_response();
-            if let Some(ct) = content_type {
-                response.headers_mut().insert(header::CONTENT_TYPE, ct);
+            // In place of the body's own octet-stream type
+            for (name, value) in kept {
+                response.headers_mut().insert(name, value);
             }
             response
         }

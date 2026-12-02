@@ -29,7 +29,7 @@ Every route except `/v0/health` needs a token, sent as `Authorization: Bearer <t
 }
 ```
 
-- `id` — chosen by the client; letters, digits, `-`, `_` and `.`, up to 200 characters.
+- `id` — chosen by the client; letters, digits, `-`, `_` and `.`, up to 200 characters, and not only dots.
 - `exitCode` — set once the session ended; `null` while running or when it was killed by a signal.
 - `agent` — set for sessions started with an `agent` (`"claude"`, `"codex"`).
 - `status` — what the agent is doing; see [Status](#status). Left out for a session without an agent, and by cores before 0.3.18.
@@ -67,11 +67,14 @@ How it's known, for Claude: every hook in the settings file runs `tui-do-core ho
 | `GET` | `/v0/sessions` | | `[Session]` |
 | `POST` | `/v0/sessions` | Spawn request | `Session` |
 | `GET` | `/v0/sessions/{id}` | | `Session` or 404 |
-| `DELETE` | `/v0/sessions/{id}` | | 204; kills the process, forgets the session and deletes its uploads |
+| `DELETE` | `/v0/sessions/{id}` | | 204; kills the process, forgets the session and deletes its uploads and [images](#images) |
 | `POST` | `/v0/sessions/{id}/input` | `{ "data": "ls\n" }` | 204 |
 | `POST` | `/v0/sessions/{id}/resize` | `{ "cols": 120, "rows": 40 }` | 204 |
 | `GET` | `/v0/sessions/{id}/snapshot` | | `{ data, alive, exitCode, session }` |
 | `POST` | `/v0/sessions/{id}/files` | `{ "fileName": "shot.png", "dataBase64": "…" }` (up to 32 MB) | `{ path }`: where it's saved on this machine, in `uploads/<id>/`, for the session's program to read. A taken name gets a number. Uploads are deleted with the session, or after 7 days |
+| `GET` | `/v0/sessions/{id}/media` | | `{ media: [Image] }`: the [images](#images) its agent looked at or sent, oldest first (cores 0.3.38 and later) |
+| `GET` | `/v0/sessions/{id}/media/{name}` | | the image's bytes, with its `Content-Type`. Its name changes with its content, so it can be cached for good |
+| `POST` | `/v0/sessions/{id}/media` | `{ "path": "/tmp/shots/home.png" }` | `Image`: an image file on this machine, kept with the session's images as `opened`, for showing a path from its terminal. The same image the session has already is answered as it was kept. A full path or one from `~/`; 404 when there's no file, 413 over 25 MB, 415 when it isn't a PNG, JPEG, GIF or WebP |
 
 ### Spawn request
 
@@ -91,6 +94,36 @@ How it's known, for Claude: every hook in the settings file runs `tui-do-core ho
 All fields except `id` are optional. An empty `argv` runs the user's default shell as a login shell. An empty `env` inherits the core's environment; a non-empty one replaces it. `cwd` may start with `~/`. If a live session with this id exists it's returned unchanged; a dead one is replaced.
 
 With `"agent": "claude"` the core adds `TUI_DO_CLAUDE_SETTINGS` (a Claude Code settings file with hooks that report its [status](#status)) and `TUI_DO_CLAUDE_STATE_FILE` to the environment. Start Claude with `claude --settings "$TUI_DO_CLAUDE_SETTINGS"` to get exact statuses.
+
+### Images
+
+A terminal can't show the screenshots an agent takes and looks at, so the core keeps them with the session for clients to show beside it. On `PostToolUse` the hook (`tui-do-core hook`, see [Status](#status)) keeps:
+
+- the images the tool handed the agent: a `Read` of an image file, a tool that returns one (a screenshot from a browser or the screen), and in any of the shapes Claude and Codex hand their hooks (Claude's `{ type: "image", file: { base64 } }`, content blocks, MCP's `{ type: "image", data }`, OpenAI's `input_image` data URLs, `Bash` output that's an image);
+- the image files Claude sends the user with `SendUserFile`, with its caption;
+- for Codex's `view_image`, the file at its path, when the hook isn't handed the image itself.
+
+Only PNG, JPEG, GIF and WebP, told by their bytes, up to 25 MB. The image kept is the one the agent saw, so a large one comes resized, as the Claude app shows it. They're kept on the session's machine in `claude-hooks/media/<id>/`, each named after its file (else the tool) and a hash of its content, so the same image is kept once per session. A session's images are deleted with the session, and any image after 7 days.
+
+```json
+{
+  "name": "home-3f1a9c0b72de.png",
+  "at": "2026-12-02T08:12:33.120Z",
+  "kind": "seen",
+  "tool": "Read",
+  "source": "/tmp/shots/home.png",
+  "caption": "Before and after",
+  "type": "image/png",
+  "size": 48213
+}
+```
+
+- `kind` — `seen` (the agent looked at it), `sent` (the agent sent it to you) or `opened` (opened from the terminal with `POST …/media`).
+- `tool` — the tool it came through; left out for `opened`.
+- `source` — the file it came from, as the agent or the client named it; left out for an image a tool made.
+- `caption` — what the agent said with an image it sent; left out when there's none.
+
+A new image comes as a [`sessionMedia`](#events) event. A fleet device's sessions' images are reached through `/v0/devices/{id}/sessions/{session}/media…` on the home.
 
 ### Snapshots
 
@@ -145,9 +178,10 @@ Client → server (one connection keeps keystrokes for all sessions in order):
 { "type": "sessionTyped", "id": "my-task" }
 { "type": "sessionQuiet", "id": "my-task" }
 { "type": "sessionResized", "id": "my-task", "cols": 120, "rows": 40 }
+{ "type": "sessionMedia", "id": "my-task", "media": { "name": "home-3f1a9c0b72de.png", "kind": "seen", … } }
 ```
 
-`output` data is always valid UTF-8; a character split across PTY reads is held back until it's complete. `sessionQuiet` fires when a session has produced no output for 2 seconds. `sessionResized` fires when the PTY takes another size (see [Several clients on one session](#several-clients-on-one-session)).
+`output` data is always valid UTF-8; a character split across PTY reads is held back until it's complete. `sessionQuiet` fires when a session has produced no output for 2 seconds. `sessionResized` fires when the PTY takes another size (see [Several clients on one session](#several-clients-on-one-session)). `sessionMedia` (cores 0.3.38 and later) fires when the session has another [image](#images), with the image.
 
 `sessionStatus` (cores 0.3.18 and later) carries a session's new [status](#status) whenever it changes, also when the session ends (`ended`, just before `sessionExited`). `agentState` follows it when the three-word state changed too, for clients from before statuses; its `seq` is that status's, so a client that takes `sessionStatus` ignores an `agentState` with a `seq`. An `agentState` that's `waiting` can carry `detail`; cores before 0.3.10 never send it. `sessionTyped` fires the first time someone types in a session after its status last changed, while it's `waiting` in the three-word sense (cores 0.3.12 and later).
 

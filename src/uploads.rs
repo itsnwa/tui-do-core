@@ -80,20 +80,26 @@ pub fn prune(dir: &Path, keep: Duration) {
     let Ok(sessions) = std::fs::read_dir(dir) else {
         return;
     };
-    let now = SystemTime::now();
     for folder in sessions.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-        for file in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let old = file
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= keep));
-            if old {
-                let _ = std::fs::remove_file(file.path());
-            }
-        }
-        // Only removed when empty
-        let _ = std::fs::remove_dir(&folder);
+        prune_folder(&folder, keep);
     }
+}
+
+/// Delete one session's files older than `keep`, and its folder if that
+/// leaves it empty.
+pub fn prune_folder(folder: &Path, keep: Duration) {
+    let now = SystemTime::now();
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let old = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= keep));
+        if old {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+    // Only removed when empty
+    let _ = std::fs::remove_dir(folder);
 }
 
 #[cfg(test)]
