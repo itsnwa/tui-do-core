@@ -103,7 +103,7 @@ A terminal can't show the screenshots an agent takes and looks at, so the core k
 - the image files Claude sends the user with `SendUserFile`, with its caption;
 - for Codex's `view_image`, the file at its path, when the hook isn't handed the image itself.
 
-Only PNG, JPEG, GIF and WebP, told by their bytes, up to 25 MB. The image kept is the one the agent saw, so a large one comes resized, as the Claude app shows it. They're kept on the session's machine in `claude-hooks/media/<id>/`, each named after its file (else the tool) and a hash of its content, so the same image is kept once per session. A session's images are deleted with the session, and any image after 7 days.
+Only PNG, JPEG, GIF and WebP, told by their bytes, up to 25 MB. The image kept is the one the agent saw, so a large one comes resized, as the Claude app shows it. They're kept on the session's machine in `claude-hooks/media/<id>/`, each named after its file (else the tool) and a hash of its content, so the same image is kept once per session. An image the agent sends after it looked at it is said again, as `sent` with its caption: the list has it once, as and where it was said last, and its `sessionMedia` comes again, so a client replaces the one it has by `name`. A session's images are deleted with the session, and any image after 7 days.
 
 ```json
 {

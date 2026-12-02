@@ -299,7 +299,9 @@ pub fn name_for(image: &Found, tool: Option<&str>) -> Option<String> {
 }
 
 /// Keep an image in a session's media folder and add it to the index.
-/// Returns the item kept, or None when the folder has the same image.
+/// Returns the item kept, or None when the folder has the same image. An
+/// image the agent sends after it looked at it is said again, as sent, with
+/// what the agent said with it; the index's last line for it is the one.
 pub fn save(
     folder: &Path,
     image: &Found,
@@ -310,19 +312,27 @@ pub fn save(
     let name = name_for(image, tool).context("not an image")?;
     std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
     let path = folder.join(&name);
-    let mut file = match std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
     {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(&image.bytes) {
+                // Half an image would stand in for the whole one from now on
+                let _ = std::fs::remove_file(&path);
+                return Err(err).with_context(|| format!("writing {}", path.display()));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let kept = list(folder).into_iter().find(|item| item.name == name);
+            let news = image.kind == Kind::Sent
+                && kept.is_none_or(|kept| kept.kind != Kind::Sent || kept.caption != image.caption);
+            if !news {
+                return Ok(None);
+            }
+        }
         Err(err) => return Err(err).with_context(|| format!("creating {}", path.display())),
-    };
-    if let Err(err) = file.write_all(&image.bytes) {
-        // Half an image would stand in for the whole one from now on
-        let _ = std::fs::remove_file(&path);
-        return Err(err).with_context(|| format!("writing {}", path.display()));
     }
     let item = Item {
         name,
@@ -359,19 +369,23 @@ pub fn keep(folder: &Path, input: &serde_json::Value, at: i64) {
     }
 }
 
-/// A session's images, in the order they came. An image that's gone (pruned)
-/// is left out.
+/// A session's images, in the order they came; one said again (sent after
+/// it was seen) as it was said last, where it was said last. An image
+/// that's gone (pruned) is left out.
 pub fn list(folder: &Path) -> Vec<Item> {
     let Ok(index) = std::fs::read_to_string(folder.join(INDEX)) else {
         return Vec::new();
     };
     let mut names = std::collections::HashSet::new();
-    index
+    let mut items: Vec<Item> = index
         .lines()
+        .rev()
         .filter_map(|line| serde_json::from_str::<Item>(line).ok())
         .filter(|item| valid_name(&item.name) && folder.join(&item.name).is_file())
         .filter(|item| names.insert(item.name.clone()))
-        .collect()
+        .collect();
+    items.reverse();
+    items
 }
 
 /// Delete a session's images.
@@ -570,6 +584,59 @@ mod tests {
         assert_eq!(list(&folder), [second]);
         remove(&folder);
         assert!(list(&folder).is_empty());
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[test]
+    fn an_image_sent_after_it_was_seen_should_be_said_again_as_sent() {
+        let dir = temp();
+        let seen = Found {
+            bytes: PNG.to_vec(),
+            kind: Kind::Seen,
+            source: Some("/work/shots/home.png".into()),
+            caption: None,
+        };
+        let other = Found {
+            bytes: JPEG.to_vec(),
+            kind: Kind::Seen,
+            source: Some("/work/shots/menu.jpg".into()),
+            caption: None,
+        };
+        let first = save(&dir, &seen, Some("Read"), 0)
+            .expect("saves")
+            .expect("new");
+        save(&dir, &other, Some("Read"), 1).expect("saves");
+        let sent = Found {
+            kind: Kind::Sent,
+            source: Some("shots/home.png".into()),
+            caption: Some("After".into()),
+            ..seen
+        };
+        let again = save(&dir, &sent, Some("SendUserFile"), 2)
+            .expect("saves")
+            .expect("news");
+        assert_eq!(again.name, first.name);
+        assert_eq!(again.kind, Kind::Sent);
+        assert_eq!(again.caption.as_deref(), Some("After"));
+        // Once, where it was said last
+        let listed = list(&dir);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[1], again);
+        // The same again is no news; seen again doesn't take it back
+        assert_eq!(
+            save(&dir, &sent, Some("SendUserFile"), 3).expect("saves"),
+            None
+        );
+        let seen_again = Found {
+            kind: Kind::Seen,
+            caption: None,
+            ..sent
+        };
+        assert_eq!(
+            save(&dir, &seen_again, Some("Read"), 4).expect("saves"),
+            None
+        );
+        assert_eq!(list(&dir)[1].kind, Kind::Sent);
         std::fs::remove_dir_all(dir).expect("clean up");
     }
 
