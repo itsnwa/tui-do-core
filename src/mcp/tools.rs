@@ -58,8 +58,8 @@ fn autostart_schema(description: &str) -> Json {
         "type": "object",
         "description": description,
         "properties": {
-            "agent": { "type": "string", "enum": ["claude", "codex"], "description": "The agent (default: claude)" },
-            "model": { "type": "string", "description": "Claude's --model value, or a Codex model slug (default: the agent's)" },
+            "agent": { "type": "string", "enum": ["claude", "codex", "gemini"], "description": "The agent (default: claude)" },
+            "model": { "type": "string", "description": "Claude's --model value, or a Codex/Antigravity model slug (default: the agent's)" },
             "effort": { "type": "string", "description": "Effort level, e.g. high" },
             "permission_mode": { "type": "string", "enum": SCHEDULED_PERMISSION_MODES, "description": "Claude's --permission-mode (default: default). A run that hits a permission prompt waits for the user. Modes that ask less, and skipping permission prompts, can only be set by the user in the TUI-DO app." },
             "device": { "type": "string", "description": "Fleet machine id to run on (default: the machine with the project's folder)" },
@@ -417,21 +417,22 @@ pub fn assistant_definitions() -> Vec<Tool> {
     let tool = |name: &'static str, description: &'static str, params: &[Param]| {
         Tool::new(name, description, schema(params))
     };
-    let agent_params = |first: &[Param]| -> Vec<Param> {
-        let mut params = first.to_vec();
-        params.extend([
-            ("agent", "string", "claude (default) or codex", false),
+    let agent_params =
+        |first: &[Param]| -> Vec<Param> {
+            let mut params = first.to_vec();
+            params.extend([
+            ("agent", "string", "claude (default), codex, or gemini", false),
             (
                 "model",
                 "string",
-                "Claude's --model value, or a Codex model slug (default: the agent's)",
+                "Claude's --model value, or a Codex/Antigravity model slug (default: the agent's)",
                 false,
             ),
             ("effort", "string", "Effort level, e.g. high", false),
             ("permission_mode", "string", AGENT_PERMISSION_MODE, false),
         ]);
-        params
-    };
+            params
+        };
     vec![
         tool(
             "list_machines",

@@ -72,6 +72,8 @@ pub struct AppState {
     pub sessions: Arc<TaskSessions>,
     /// This machine's Codex sessions, by task.
     pub codex_sessions: Arc<TaskSessions>,
+    /// This machine's Antigravity (Gemini) sessions, by task.
+    pub gemini_sessions: Arc<TaskSessions>,
     pub token: Arc<str>,
     pub clients: Arc<Clients>,
     pub replicas: Arc<crate::replica::Replicas>,

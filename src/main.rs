@@ -37,6 +37,8 @@ use rand::RngExt;
 const DEFAULT_ADDR: &str = "127.0.0.1:47821";
 /// Where each task's Codex session on this machine is recorded.
 const CODEX_SESSIONS_DIR: &str = "codex-sessions";
+/// Where each task's Antigravity (Gemini) session on this machine is recorded.
+const GEMINI_SESSIONS_DIR: &str = "gemini-sessions";
 /// launchd starts services with a limit of only 256 open files.
 const OPEN_FILES: u64 = 10_240;
 /// How long requests in progress get to finish when the core stops.
@@ -214,10 +216,13 @@ async fn serve() -> anyhow::Result<()> {
     }
     let exe = update::own_path(&dir)?;
     let hooks = hooks::Hooks::prepare(&dir.join("claude-hooks"), &exe)?;
-    // An installed core keeps Codex's copy of the hook pointing at itself.
-    // One run by hand (a test, a build) leaves the user's Codex alone
+    // An installed core keeps Codex's and Antigravity's copy of the hook pointing at itself.
+    // One run by hand (a test, a build) leaves the user's agents alone.
     if update::restarts_itself() && hooks::codex_home().is_some_and(|codex| codex.is_dir()) {
         tui_do_core::agents::install_codex_hook(&exe);
+    }
+    if update::restarts_itself() && hooks::gemini_config_dir().is_some_and(|dir| dir.is_dir()) {
+        tui_do_core::agents::install_gemini_hook(&exe);
     }
     let registry = Arc::new(session::Registry::new(hooks, dir.join("holders"), exe)?);
     let config = Arc::new(ConfigStore::load(dir.join("config.json"))?);
@@ -275,6 +280,7 @@ async fn serve() -> anyhow::Result<()> {
         workspace,
         sessions: Arc::new(TaskSessions::new(dir.join("task-sessions"))),
         codex_sessions: Arc::new(TaskSessions::new(dir.join(CODEX_SESSIONS_DIR))),
+        gemini_sessions: Arc::new(TaskSessions::new(dir.join(GEMINI_SESSIONS_DIR))),
         token: token.into(),
         clients: Arc::new(Clients::load(dir.join("clients.json"))?),
         replicas: Arc::new(Replicas::default()),

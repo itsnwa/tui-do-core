@@ -365,6 +365,7 @@ Two ways in:
 | `GET` | `/v0/tasks/{slug}/claude-session` | | `{ sessionId, cwd, linkedAt }` or 404 |
 | `PUT` | `/v0/tasks/{slug}/claude-session` | `{ sessionId, cwd }` (UUID, absolute path) | the stored link |
 | `GET` | `/v0/tasks/{slug}/codex-session` | | `{ sessionId, cwd, linkedAt }` for the Codex session on this machine, or 404. Written by the sessions `POST /v0/tasks/{ref}/agent` starts, when a turn ends. |
+| `GET` | `/v0/tasks/{slug}/gemini-session` | | `{ sessionId, cwd, linkedAt }` for the Antigravity (`agy`) session on this machine, or 404. Written by its hooks when a session starts or finishes a turn. |
 
 # Paired clients
 
@@ -437,13 +438,13 @@ The key is kept in `dictation.json` in the core's folder (`0600`); a new home ge
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
-| `GET` | `/v0/agents` | | `{ claude, codex }`: what the agents installed on this machine offer, `null` for one that isn't installed. `claude`: `{ models: [{ value, label, description, effortLevels, supportsAutoMode }], permissionModes }` (the models `/model` lists, and the `--permission-mode` choices). `codex`: `{ models: [{ slug, label, efforts }] }`. Cached for 30 minutes. Ask a fleet device through `/v0/devices/{id}/agents`. |
+| `GET` | `/v0/agents` | | `{ claude, codex, gemini }`: what the agents installed on this machine offer, `null` for one that isn't installed. `claude`: `{ models: [{ value, label, description, effortLevels, supportsAutoMode }], permissionModes }` (the models `/model` lists, and the `--permission-mode` choices). `codex` and `gemini` (`agy`): `{ models: [{ slug, label, efforts }] }`. Cached for 30 minutes. Ask a fleet device through `/v0/devices/{id}/agents`. |
 | `POST` | `/v0/tasks/{ref}/agent` | `{ device?, agent?, model?, effort?, permissionMode?, yolo?, includeUncommitted?, fromRemote?, resume?, worktree?, worktreePath?, cols?, rows? }` | `{ session, device, path, started }` |
 
 `POST /v0/tasks/{ref}/agent` starts a coding agent on a task the way the Mac app does, so a client only picks the options:
 
 - `device`: the machine to run on: a fleet device or the home core's own id (absent: the project's machine). On the project's machine the task works in the project's folder; on any other machine the task's code is handed over first, as with [`/handoff`](#running-a-task-on-another-machine) (`includeUncommitted` takes uncommitted changes along, `fromRemote` fetches the project's remote instead). The task's `device` is set to the machine, unless it works in place on the fleet's `codeDevice`, so a task without a `device` runs there. A project with only a remote goes through a handoff on the project's machine too.
-- `agent`: `claude` (default) or `codex`. `model` is Claude's `--model` value (`default` adds no flag) or a Codex model slug; `effort` is an effort level from `/v0/agents`; `permissionMode` is Claude's; `yolo` skips permission prompts (and Codex's sandbox).
+- `agent`: `claude` (default), `codex`, or `gemini` (Antigravity CLI `agy`). `model` is Claude's `--model` value (`default` adds no flag) or a Codex/Antigravity model slug; `effort` is an effort level from `/v0/agents`; `permissionMode` is Claude's (`--permission-mode`) or Antigravity's (`--mode`: `auto`, `accept-edits`, `plan`); `yolo` skips permission prompts (and Codex's sandbox).
 - `worktree` (Claude only): a name for a new git worktree (`--worktree`). `worktreePath`: a worktree that already exists, which Claude starts in instead. Cores before 0.3.3 ignore both.
 - The session is the task's slug, a login shell in the project's folder (or the task's folder on the machine) with `agent` set. Once the shell prints its first output (or after 5 s), the core types the agent's command with the prompt `Start working on task <id>`.
 - If the task's session is already running there, it's returned as it is with `started: false`.
@@ -591,6 +592,6 @@ Device-side routes used by the home core: `GET /v0/handoff/{project}/commits`, `
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
-| `PUT` | `/v0/agents/setup` | `{ instructions }` | `{ claude, codex, codexHookToReview }`: which agents were set up, and whether Codex's hook was added or changed |
+| `PUT` | `/v0/agents/setup` | `{ instructions }` | `{ claude, codex, gemini, codexHookToReview }`: which agents were set up, and whether Codex's hook was added or changed |
 
-Registers `tui-do-core mcp` with the coding agents installed on that machine (`claude mcp add --scope user`, `codex mcp add`), writes `instructions` (a markdown section starting with `## TUI-DO Task Workflow (MCP Server)`) into `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` (replacing an earlier version), and allows `mcp__tui-do__*` in Claude Code's settings. For Codex it also puts the hook its sessions report their [status](#status) with into `~/.codex/hooks.json` (`$CODEX_HOME` if set), next to whatever hooks are there (cores 0.3.20 and later). Codex only runs a hook its user has reviewed: when `codexHookToReview` is true, run `/hooks` in Codex on that machine once and trust it. An installed core also keeps that hook pointing at itself when it starts. `POST /v0/fleet/install` does this on the new machine when its body includes `instructions`.
+Registers `tui-do-core mcp` with the coding agents installed on that machine (`claude mcp add --scope user`, `codex mcp add`, `agy mcp add`), writes `instructions` (a markdown section starting with `## TUI-DO Task Workflow (MCP Server)`) into `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` (replacing an earlier version), and allows the TUI-DO tools in Claude Code (`mcp__tui-do__*`) and Antigravity (`mcp(tui-do/*)`). For Codex and Antigravity it also puts the hooks their sessions report their [status](#status) with into `~/.codex/hooks.json` (`$CODEX_HOME` if set) and `~/.gemini/config/hooks.json`, next to whatever hooks are there. Codex only runs a hook its user has reviewed: when `codexHookToReview` is true, run `/hooks` in Codex on that machine once and trust it. An installed core also keeps those hooks pointing at itself when it starts. `POST /v0/fleet/install` does this on the new machine when its body includes `instructions`.

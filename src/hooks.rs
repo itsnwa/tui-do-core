@@ -103,10 +103,10 @@ fn is_ours(hook: &serde_json::Value) -> bool {
 /// Codex then asks the user to review the hook before it runs it.
 pub fn install_codex(hooks_json: &Path, exe: &Path) -> anyhow::Result<bool> {
     let current = std::fs::read_to_string(hooks_json).ok();
-    let mut json: serde_json::Value = match &current {
-        Some(text) => serde_json::from_str(text)
+    let mut json: serde_json::Value = match current.as_deref().map(str::trim) {
+        Some(text) if !text.is_empty() => serde_json::from_str(text)
             .with_context(|| format!("{} isn't valid JSON", hooks_json.display()))?,
-        None => json!({}),
+        _ => json!({}),
     };
     let root = json
         .as_object_mut()
@@ -165,6 +165,44 @@ pub fn codex_home() -> Option<PathBuf> {
         Some(dir) => Some(PathBuf::from(dir)),
         None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")),
     }
+}
+
+/// Where Antigravity keeps its global config (`~/.gemini/config`).
+pub fn gemini_config_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".gemini/config"))
+}
+
+/// Put TUI-DO's hook into Antigravity's `~/.gemini/config/hooks.json` under its
+/// own top-level `"tui-do"` key, leaving other hooks untouched. True if changed.
+pub fn install_gemini(hooks_json: &Path, exe: &Path) -> anyhow::Result<bool> {
+    let current = std::fs::read_to_string(hooks_json).ok();
+    let mut json: serde_json::Value = match current.as_deref().map(str::trim) {
+        Some(text) if !text.is_empty() => serde_json::from_str(text)
+            .with_context(|| format!("{} isn't valid JSON", hooks_json.display()))?,
+        _ => json!({}),
+    };
+    let root = json
+        .as_object_mut()
+        .context("Antigravity's hooks.json isn't a JSON object")?;
+    let handler = json!({ "type": "command", "command": command(exe), "timeout": 5 });
+    let grouped = json!([{ "matcher": "*", "hooks": [handler] }]);
+    let ours = json!({
+        "SessionStart": [handler],
+        "PreInvocation": [handler],
+        "PreToolUse": grouped,
+        "PostToolUse": grouped,
+        "Stop": [handler],
+    });
+    if root.get("tui-do") == Some(&ours) {
+        return Ok(false);
+    }
+    root.insert("tui-do".into(), ours);
+    if let Some(dir) = hooks_json.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(hooks_json, serde_json::to_string_pretty(&json)? + "\n")
+        .with_context(|| format!("writing {}", hooks_json.display()))?;
+    Ok(true)
 }
 
 fn shell_quote(value: &str) -> String {
@@ -285,11 +323,47 @@ pub fn run() {
     if let Some(record) = Record::of_hook(&input, now) {
         let _ = append(&log_file(state_file), &record);
     }
+    // Antigravity hooks carry conversationId + cwd on every event; link the
+    // task's session on start/stop so reopening the task resumes it.
+    if matches!(
+        input["hookEventName"].as_str(),
+        Some("SessionStart" | "Stop")
+    ) {
+        link_gemini_session(state_file, &input);
+    }
     if input["hook_event_name"] == "PostToolUse"
         && let Some(folder) = media_folder(state_file)
     {
         crate::media::keep(&folder, &input, now);
     }
+}
+
+/// Record the Antigravity conversation running in this TUI-DO session under
+/// `<core_dir>/gemini-sessions/<task-slug>.json`.
+fn link_gemini_session(state_file: &Path, input: &serde_json::Value) {
+    let Some(session_id) = input["conversationId"].as_str() else {
+        return;
+    };
+    let Some(cwd) = input["cwd"].as_str() else {
+        return;
+    };
+    let Some(task) = std::env::var(SESSION_ENV).ok().filter(|t| !t.is_empty()) else {
+        return;
+    };
+    // state_file is `<core_dir>/claude-hooks/state/<id>.state`
+    let Some(core_dir) = state_file
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    else {
+        return;
+    };
+    let link = crate::links::SessionLink {
+        session_id: session_id.to_string(),
+        cwd: cwd.to_string(),
+        linked_at: None,
+    };
+    let _ = crate::links::TaskSessions::new(core_dir.join("gemini-sessions")).set(&task, &link);
 }
 
 /// Whether this process runs in the session its environment names. An agent
@@ -442,7 +516,7 @@ impl Log {
 
 /// Whether sessions of this agent report their state to a state file.
 pub fn reports_state(agent: Option<&str>) -> bool {
-    matches!(agent, Some("claude" | "codex"))
+    matches!(agent, Some("claude" | "codex" | "gemini"))
 }
 
 pub fn read_state(path: &Path) -> Option<AgentState> {
@@ -480,7 +554,10 @@ pub fn read_input(state_file: &Path) -> Option<serde_json::Value> {
 
 /// One line on what a hook's input says the agent waits for.
 pub(crate) fn detail(input: &serde_json::Value) -> Option<String> {
-    let text = if let Some(question) = input["tool_input"]["questions"][0]["question"].as_str() {
+    let text = if let Some(question) = input["tool_input"]["questions"][0]["question"]
+        .as_str()
+        .or_else(|| input["toolCall"]["args"]["questions"][0]["question"].as_str())
+    {
         question.to_string()
     } else if input["tool_name"] == "ExitPlanMode" {
         "Plan ready for review".to_string()
@@ -488,15 +565,18 @@ pub(crate) fn detail(input: &serde_json::Value) -> Option<String> {
         permission(input)
     } else if let Some(message) = input["message"].as_str() {
         message.to_string()
-    } else {
-        let reply = input["last_assistant_message"]
-            .as_str()
-            .or_else(|| input["last-assistant-message"].as_str())?;
+    } else if let Some(reply) = input["last_assistant_message"]
+        .as_str()
+        .or_else(|| input["last-assistant-message"].as_str())
+    {
         reply
             .lines()
             .rev()
             .find(|line| !line.trim().is_empty())?
             .to_string()
+    } else {
+        let err = input["error"].as_str().filter(|e| !e.trim().is_empty())?;
+        err.to_string()
     };
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(DETAIL_MAX) {
@@ -586,6 +666,33 @@ mod tests {
         std::fs::write(&file, "{ not json").expect("write");
         assert!(install_codex(&file, Path::new("/tui-do-core")).is_err());
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "{ not json");
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[test]
+    fn gemini_s_hooks_should_gain_ours_and_keep_the_user_s() {
+        let dir = std::env::temp_dir().join(format!("tui-do-gemini-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let file = dir.join("hooks.json");
+        let theirs = json!({
+            "user-lint": {
+                "PostToolUse": [{ "matcher": "write_file", "hooks": [{ "type": "command", "command": "lint.sh" }] }]
+            }
+        });
+        std::fs::write(&file, theirs.to_string()).expect("write");
+
+        assert!(install_gemini(&file, Path::new("/old/tui-do-core")).expect("install"));
+        assert!(!install_gemini(&file, Path::new("/old/tui-do-core")).expect("idempotent"));
+        assert!(install_gemini(&file, Path::new("/new/tui-do-core")).expect("update"));
+
+        let text = std::fs::read_to_string(&file).expect("read");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert!(json["user-lint"].is_object());
+        let ours = r#"test -n "$TUI_DO_CLAUDE_STATE_FILE" && '/new/tui-do-core' hook; true"#;
+        assert_eq!(json["tui-do"]["SessionStart"][0]["command"], ours);
+        assert_eq!(json["tui-do"]["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(json["tui-do"]["PreToolUse"][0]["hooks"][0]["command"], ours);
+        assert!(!text.contains("/old/"));
         std::fs::remove_dir_all(dir).expect("clean up");
     }
 
