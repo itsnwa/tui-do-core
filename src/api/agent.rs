@@ -52,6 +52,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/v0/agents", get(options))
         .route("/v0/tasks/{reference}/agent", post(start))
         .route("/v0/tasks/{slug}/codex-session", get(codex_session))
+        .route("/v0/tasks/{slug}/gemini-session", get(gemini_session))
 }
 
 async fn options() -> Response {
@@ -91,6 +92,39 @@ async fn codex_link(state: &AppState, device: Option<&Device>, slug: &str) -> Op
     res.error_for_status().ok()?.json().await.ok()
 }
 
+/// The Antigravity (Gemini) session this machine has for the task, if it can still be resumed.
+fn local_gemini_link(state: &AppState, slug: &str) -> Option<SessionLink> {
+    let link = state.gemini_sessions.get(slug)?;
+    std::path::Path::new(&link.cwd).is_dir().then_some(link)
+}
+
+async fn gemini_session(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    match local_gemini_link(&state, &slug) {
+        Some(link) => Json(link).into_response(),
+        None => error(
+            StatusCode::NOT_FOUND,
+            "no Antigravity session linked to this task on this machine",
+        ),
+    }
+}
+
+/// The task's Antigravity session on the machine it would run on.
+async fn gemini_link(state: &AppState, device: Option<&Device>, slug: &str) -> Option<SessionLink> {
+    let Some(device) = device else {
+        return local_gemini_link(state, slug);
+    };
+    let res = state
+        .fleet
+        .client()
+        .get(format!("{}/v0/tasks/{slug}/gemini-session", device.address))
+        .bearer_auth(&device.token)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    res.error_for_status().ok()?.json().await.ok()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StartAgent {
@@ -98,7 +132,7 @@ pub(crate) struct StartAgent {
     /// machine the projects' folders are on.
     #[serde(default)]
     device: Option<String>,
-    /// `claude` (the default) or `codex`.
+    /// `claude` (the default), `codex`, or `gemini`.
     #[serde(default)]
     agent: Option<String>,
     /// Claude's `--model` value (`default` = none), or a Codex model slug.
@@ -145,6 +179,7 @@ fn default_rows() -> u16 {
 enum Agent {
     Claude,
     Codex,
+    Gemini,
 }
 
 fn shell_quote(value: &str) -> String {
@@ -312,6 +347,33 @@ fn launch(
             }
             format!("{cmd} {prompt}")
         }
+        Agent::Gemini => {
+            if let Some(link) = resume {
+                return format!(
+                    "cd {} && agy -r {}",
+                    shell_quote(&link.cwd),
+                    shell_quote(&link.session_id)
+                );
+            }
+            let mut cmd = String::from("agy");
+            if let Some(mode) = req
+                .permission_mode
+                .as_deref()
+                .filter(|m| matches!(*m, "auto" | "accept-edits" | "plan"))
+            {
+                cmd += &format!(" --mode {mode}");
+            }
+            if let Some(model) = model {
+                cmd += &format!(" --model {}", shell_quote(model));
+            }
+            if let Some(effort) = effort {
+                cmd += &format!(" --effort {effort}");
+            }
+            if req.yolo {
+                cmd += " --dangerously-skip-permissions";
+            }
+            format!("{cmd} -i {prompt}")
+        }
     }
 }
 
@@ -338,6 +400,7 @@ pub(crate) async fn start_agent(
     let agent = match req.agent.as_deref() {
         None | Some("claude") => Agent::Claude,
         Some("codex") => Agent::Codex,
+        Some("gemini") => Agent::Gemini,
         Some(other) => return fail(StatusCode::BAD_REQUEST, &format!("unknown agent {other:?}")),
     };
     if req.cols == 0 || req.rows == 0 {
@@ -462,8 +525,12 @@ pub(crate) async fn start_agent(
         }
     }
 
-    let resume = if req.resume && agent == Agent::Codex {
-        codex_link(state, device.as_ref(), &task.slug).await
+    let resume = if req.resume {
+        match agent {
+            Agent::Codex => codex_link(state, device.as_ref(), &task.slug).await,
+            Agent::Gemini => gemini_link(state, device.as_ref(), &task.slug).await,
+            Agent::Claude => None,
+        }
     } else {
         None
     };
@@ -513,6 +580,7 @@ pub(crate) async fn start_worker(
     let agent = match worker.req.agent.as_deref() {
         None | Some("claude") => Agent::Claude,
         Some("codex") => Agent::Codex,
+        Some("gemini") => Agent::Gemini,
         Some(other) => {
             return Err((StatusCode::BAD_REQUEST, format!("unknown agent {other:?}")));
         }
@@ -659,6 +727,7 @@ fn agent_name(agent: &Agent) -> &'static str {
     match agent {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
+        Agent::Gemini => "gemini",
     }
 }
 
@@ -920,6 +989,38 @@ mod tests {
                 "cd '/code/it'\\''s' && {CODEX}{CODEX_NOTIFY} \
                  resume '01a1c173-979a-70e0-bbe0-b83e52032d3f'"
             )
+        );
+    }
+
+    #[test]
+    fn gemini_command_should_pass_model_effort_mode_and_prompt() {
+        let req = request(Some("gemini-4-neon"), Some("high"), Some("auto"), true);
+        assert_eq!(
+            command(&Agent::Gemini, &req, "t", "26-001", false, None, None),
+            "agy --mode auto --model 'gemini-4-neon' --effort high \
+             --dangerously-skip-permissions -i \"Start working on task 26-001\""
+        );
+    }
+
+    #[test]
+    fn resuming_gemini_should_continue_the_conversation_in_its_folder() {
+        let req = request(Some("gemini-4-neon"), Some("high"), None, true);
+        let link = SessionLink {
+            session_id: "01a1c173-979a-70e0-bbe0-b83e52032d3f".into(),
+            cwd: "/code/it's".into(),
+            linked_at: None,
+        };
+        assert_eq!(
+            command(
+                &Agent::Gemini,
+                &req,
+                "t",
+                "26-001",
+                false,
+                Some(&link),
+                None
+            ),
+            "cd '/code/it'\\''s' && agy -r '01a1c173-979a-70e0-bbe0-b83e52032d3f'"
         );
     }
 

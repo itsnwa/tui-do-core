@@ -203,7 +203,7 @@ fn resolve<Z: TimeZone>(zone: &Z, local: NaiveDateTime) -> Option<DateTime<Utc>>
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Autostart {
-    /// `claude` (the default) or `codex`.
+    /// `claude` (the default), `codex`, or `gemini`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,9 +271,9 @@ impl Autostart {
 
     pub fn validate(&self) -> Result<(), String> {
         match self.agent.as_deref() {
-            None | Some("claude" | "codex") => Ok(()),
+            None | Some("claude" | "codex" | "gemini") => Ok(()),
             Some(other) => Err(format!(
-                "autostart.agent must be claude or codex, got {other:?}"
+                "autostart.agent must be claude, codex, or gemini, got {other:?}"
             )),
         }
     }

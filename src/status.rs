@@ -231,10 +231,19 @@ fn hash(text: &str) -> u64 {
 }
 
 impl Record {
-    /// The record of a hook's input (what Claude Code and Codex pipe to a
-    /// hook's command); None if it isn't one.
+    /// The record of a hook's input (what Claude Code, Codex, or Antigravity
+    /// pipes to a hook's command); None if it isn't one.
     pub fn of_hook(input: &serde_json::Value, now: i64) -> Option<Self> {
-        let event = input["hook_event_name"].as_str()?;
+        if let Some(event) = input["hook_event_name"].as_str() {
+            return Self::of_claude_or_codex_hook(event, input, now);
+        }
+        if let Some(event) = input["hookEventName"].as_str() {
+            return Self::of_antigravity_hook(event, input, now);
+        }
+        None
+    }
+
+    fn of_claude_or_codex_hook(event: &str, input: &serde_json::Value, now: i64) -> Option<Self> {
         let text = |key: &str| input[key].as_str().map(str::to_string);
         let kind = match event {
             "Notification" => text("notification_type"),
@@ -273,6 +282,68 @@ impl Record {
             agent: text("agent_id"),
             kind,
             detail: says.then(|| crate::hooks::detail(input)).flatten(),
+            background,
+        })
+    }
+
+    /// Map Antigravity's camelCase hook payloads onto the same lifecycle events.
+    fn of_antigravity_hook(event: &str, input: &serde_json::Value, now: i64) -> Option<Self> {
+        let session = input["conversationId"].as_str().map(str::to_string);
+        let tool_call = &input["toolCall"];
+        let tool = tool_call["name"].as_str().map(str::to_string);
+        let id = tool_call["id"].as_str().map(str::to_string);
+        let tool_input = tool_call.get("args").map(|args| hash(&args.to_string()));
+        let error = input["error"]
+            .as_str()
+            .filter(|e| !e.trim().is_empty())
+            .map(str::to_string);
+
+        let (mapped, kind, detail, background) = match event {
+            "SessionStart" => ("SessionStart", None, None, false),
+            "PreInvocation" => {
+                // invocationNum == 0 starts a new user turn; later invocations
+                // follow finished tool calls, matching Codex's PreModelRequest.
+                let mapped = if input["invocationNum"].as_u64().unwrap_or(0) == 0 {
+                    "UserPromptSubmit"
+                } else {
+                    "PreModelRequest"
+                };
+                (mapped, None, None, false)
+            }
+            "PreToolUse" => {
+                let asks = matches!(
+                    tool.as_deref(),
+                    Some("ask_question" | "ask_permission" | "ask_custom_permission")
+                );
+                let detail = asks.then(|| crate::hooks::detail(input)).flatten();
+                ("PreToolUse", None, detail, false)
+            }
+            "PostToolUse" => {
+                let mapped = if error.is_some() {
+                    "PostToolUseFailure"
+                } else {
+                    "PostToolUse"
+                };
+                (mapped, None, None, false)
+            }
+            "Stop" => match input["terminationReason"].as_str() {
+                Some("ERROR") => ("StopFailure", Some("error".to_string()), error, false),
+                Some("USER_CANCELED") => ("Interrupt", None, None, false),
+                _ => ("Stop", None, None, input["fullyIdle"] == false),
+            },
+            _ => return None,
+        };
+
+        Some(Self {
+            t: now,
+            event: mapped.to_string(),
+            session,
+            tool,
+            id,
+            input: tool_input,
+            agent: None,
+            kind,
+            detail,
             background,
         })
     }
@@ -379,8 +450,9 @@ impl Agent {
             }
             "PreToolUse" => {
                 let ask = match record.tool.as_deref() {
-                    Some("AskUserQuestion") => Some("question"),
+                    Some("AskUserQuestion" | "ask_question") => Some("question"),
                     Some("ExitPlanMode") => Some("plan"),
+                    Some("ask_permission" | "ask_custom_permission") => Some("permission"),
                     _ => None,
                 };
                 self.tools.push(Tool {
@@ -1129,5 +1201,54 @@ mod tests {
             record
         );
         assert_eq!(Record::of_hook(&json!({ "message": "no event" }), 1), None);
+    }
+
+    #[test]
+    fn antigravity_hooks_should_drive_session_status() {
+        let cid = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let working = after(&[
+            json!({ "hookEventName": "SessionStart", "conversationId": cid }),
+            json!({ "hookEventName": "PreInvocation", "conversationId": cid, "invocationNum": 0 }),
+        ]);
+        assert_eq!(working.view(), view(State::Working, "turn", None));
+        assert_eq!(working.session.as_deref(), Some(cid));
+
+        let asked = after(&[
+            json!({ "hookEventName": "PreInvocation", "conversationId": cid, "invocationNum": 0 }),
+            json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": cid,
+                "toolCall": {
+                    "id": "call-1",
+                    "name": "ask_question",
+                    "args": { "questions": [{ "question": "Proceed?" }] }
+                }
+            }),
+        ]);
+        assert_eq!(
+            asked.view(),
+            view(State::Blocked, "question", Some("Proceed?"))
+        );
+
+        let done = after(&[
+            json!({ "hookEventName": "PreInvocation", "conversationId": cid, "invocationNum": 0 }),
+            json!({ "hookEventName": "Stop", "conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true }),
+        ]);
+        assert_eq!(done.view(), view(State::Ready, "finished", None));
+
+        let canceled = after(&[
+            json!({ "hookEventName": "PreInvocation", "conversationId": cid, "invocationNum": 0 }),
+            json!({ "hookEventName": "Stop", "conversationId": cid, "terminationReason": "USER_CANCELED" }),
+        ]);
+        assert_eq!(canceled.view(), view(State::Ready, "interrupted", None));
+
+        let failed = after(&[
+            json!({ "hookEventName": "PreInvocation", "conversationId": cid, "invocationNum": 0 }),
+            json!({ "hookEventName": "Stop", "conversationId": cid, "terminationReason": "ERROR", "error": "Quota exceeded" }),
+        ]);
+        assert_eq!(
+            failed.view(),
+            view(State::Failed, "error", Some("Quota exceeded"))
+        );
     }
 }
