@@ -48,7 +48,7 @@ pub enum CallOutcome {
 }
 
 /// Send a call to another core's `POST /v0/mcp/call`.
-async fn forward_call(
+pub async fn forward_call(
     client: &reqwest::Client,
     endpoint: &str,
     token: &str,

@@ -34,20 +34,32 @@ impl SessionLink {
     }
 
     /// The Claude Code session that launched this process, from
-    /// `~/.claude/sessions/<parent pid>.json`. Only set when Claude Code is
-    /// the parent (`CLAUDECODE=1`).
+    /// `~/.claude/sessions/<pid>.json`. Walks up ancestor PIDs so it works
+    /// both when Claude spawns `tui-do-core mcp` directly and when Claude
+    /// runs `tui-do start` inside a shell. Only set when `CLAUDECODE=1`.
     pub fn of_parent_claude() -> Option<Self> {
         if std::env::var("CLAUDECODE").ok().as_deref() != Some("1") {
             return None;
         }
-        let ppid = std::os::unix::process::parent_id();
-        let home = std::env::var_os("HOME")?;
-        let path = PathBuf::from(home)
-            .join(".claude/sessions")
-            .join(format!("{ppid}.json"));
+        let sessions_dir = PathBuf::from(std::env::var_os("HOME")?).join(".claude/sessions");
+        let mut pid = std::os::unix::process::parent_id();
+        for _ in 0..8 {
+            if pid <= 1 {
+                break;
+            }
+            if let Some(link) = Self::from_claude_session_file(&sessions_dir, pid) {
+                return Some(link);
+            }
+            pid = parent_pid_of(pid)?;
+        }
+        None
+    }
+
+    fn from_claude_session_file(sessions_dir: &Path, pid: u32) -> Option<Self> {
+        let path = sessions_dir.join(format!("{pid}.json"));
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-        if json.get("pid").and_then(serde_json::Value::as_u64) != Some(u64::from(ppid)) {
+        if json.get("pid").and_then(serde_json::Value::as_u64) != Some(u64::from(pid)) {
             return None;
         }
         let link = SessionLink {
@@ -71,6 +83,26 @@ impl SessionLink {
         };
         link.validate().ok().map(|()| link)
     }
+}
+
+/// Parent PID of `pid`, or `None` if it can't be read.
+fn parent_pid_of(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+        && let Some(ppid) = rest.split_whitespace().nth(1)
+        && let Ok(parsed) = ppid.parse::<u32>()
+    {
+        return Some(parsed);
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// The newest file under `dir` whose name ends in `suffix`, `depth` folders down.

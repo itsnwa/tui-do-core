@@ -9,6 +9,7 @@ pub mod apns;
 pub mod artifacts;
 pub mod assistant;
 pub mod claude_status;
+pub mod cli;
 pub mod clients;
 pub mod config;
 pub mod dictation;

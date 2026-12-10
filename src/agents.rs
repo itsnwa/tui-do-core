@@ -1,10 +1,9 @@
 //! Sets up the coding agents installed on this machine (Claude Code, Codex,
-//! Antigravity) to use the TUI-DO tools: registers `tui-do-core mcp` in their
-//! own config, writes the workflow instructions into their global instructions
-//! file, and allows the tools where the agent supports allow rules. Registering
-//! it with the agent (rather than passing a config per session) keeps it
-//! working across `/login` and restarts. Codex and Antigravity also get the
-//! hooks their sessions report their status with.
+//! Antigravity) to use the `tui-do` CLI: ensures the `tui-do` symlink is on
+//! `$PATH`, writes the workflow instructions into each agent's global
+//! instructions file, configures CLI permissions / sandbox rules, and removes
+//! any legacy `tui-do` MCP server registration. Codex and Antigravity also get
+//! the hooks their sessions report their status with.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,10 +12,28 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// The heading the instructions section starts with; it runs to the next `## `.
-const MARKER: &str = "## TUI-DO Task Workflow (MCP Server)";
-const TOOL_PERMISSION: &str = "mcp__tui-do__*";
-const GEMINI_TOOL_PERMISSION: &str = "mcp(tui-do/*)";
+/// Prefix shared by both the current heading (`## TUI-DO Task Workflow`) and
+/// the legacy heading (`## TUI-DO Task Workflow (MCP Server)`), so updating
+/// replaces either in place.
+const MARKER: &str = "## TUI-DO Task Workflow";
+
+const CLAUDE_CLI_PERMISSION: &str = "Bash(tui-do:*)";
+const LEGACY_CLAUDE_MCP_PERMISSION: &str = "mcp__tui-do__*";
+const CLAUDE_SANDBOX_EXCLUDED: &str = "tui-do";
+
+const GEMINI_CLI_PERMISSIONS: [&str; 2] = ["command(tui-do)", "unsandboxed(tui-do)"];
+const LEGACY_GEMINI_MCP_PERMISSION: &str = "mcp(tui-do/*)";
+
+/// Codex execpolicy rule file managed by TUI-DO (`~/.codex/rules/tui-do.rules`).
+const CODEX_RULES_FILE: &str = "tui-do.rules";
+const CODEX_RULES_CONTENT: &str = "\
+# Managed by TUI-DO — allows coding agents to run the tui-do CLI without prompting.
+prefix_rule(
+    pattern = [\"tui-do\"],
+    decision = \"allow\",
+    justification = \"TUI-DO CLI talks to the local tui-do-core daemon\",
+)
+";
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,22 +59,12 @@ fn installed(cli: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn run(cli: &str, args: &[&str]) -> anyhow::Result<()> {
-    let out = Command::new(cli)
-        .args(args)
-        .output()
-        .with_context(|| format!("running {cli}"))?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{cli} {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(())
+fn run_best_effort(cli: &str, args: &[&str]) {
+    let _ = Command::new(cli).args(args).output();
 }
 
 /// Put `section` (which starts with [`MARKER`]) into a markdown file,
-/// replacing an earlier version of it.
+/// replacing an earlier version (including the legacy MCP Server heading).
 pub fn write_section(path: &Path, section: &str) -> anyhow::Result<()> {
     let current = std::fs::read_to_string(path).unwrap_or_default();
     let section = section.trim_end();
@@ -81,8 +88,14 @@ pub fn write_section(path: &Path, section: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Allow a tool permission entry in an agent's JSON settings (`permissions.allow`).
-fn allow_tools(settings: &Path, permission: &str) -> anyhow::Result<()> {
+/// Update `permissions.allow` (adding `add`, removing `remove`) and optionally
+/// `sandbox.excludedCommands` in an agent's JSON settings file.
+fn update_json_settings(
+    settings: &Path,
+    add: &[&str],
+    remove: &[&str],
+    exclude_sandbox: Option<&str>,
+) -> anyhow::Result<()> {
     let mut json: Value = match std::fs::read_to_string(settings) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
             .with_context(|| format!("{} isn't valid JSON", settings.display()))?,
@@ -91,17 +104,44 @@ fn allow_tools(settings: &Path, permission: &str) -> anyhow::Result<()> {
     let object = json
         .as_object_mut()
         .context("settings aren't a JSON object")?;
+    let mut changed = false;
+
     let permissions = object.entry("permissions").or_insert_with(|| json!({}));
     let allow = permissions
         .as_object_mut()
         .context("permissions isn't an object")?
         .entry("allow")
-        .or_insert_with(|| json!([]));
-    let list = allow
+        .or_insert_with(|| json!([]))
         .as_array_mut()
         .context("permissions.allow isn't a list")?;
-    if !list.iter().any(|v| v == permission) {
-        list.push(permission.into());
+    let before_len = allow.len();
+    allow.retain(|v| !v.as_str().is_some_and(|s| remove.contains(&s)));
+    if allow.len() != before_len {
+        changed = true;
+    }
+    for entry in add {
+        if !allow.iter().any(|v| v == *entry) {
+            allow.push((*entry).into());
+            changed = true;
+        }
+    }
+
+    if let Some(cmd) = exclude_sandbox {
+        let sandbox = object.entry("sandbox").or_insert_with(|| json!({}));
+        if let Some(sandbox_obj) = sandbox.as_object_mut() {
+            let excluded = sandbox_obj
+                .entry("excludedCommands")
+                .or_insert_with(|| json!([]));
+            if let Some(list) = excluded.as_array_mut()
+                && !list.iter().any(|v| v == cmd)
+            {
+                list.push(cmd.into());
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
         if let Some(dir) = settings.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -110,39 +150,55 @@ fn allow_tools(settings: &Path, permission: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Write TUI-DO's execpolicy rule into `<codex_home>/rules/tui-do.rules`.
+fn write_codex_rules(codex_home: &Path) -> anyhow::Result<()> {
+    let path = codex_home.join("rules").join(CODEX_RULES_FILE);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(CODEX_RULES_CONTENT) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, CODEX_RULES_CONTENT)?;
+    Ok(())
+}
+
 /// Set up every agent installed here. `instructions` is the workflow section.
 pub fn setup(instructions: &str, core_dir: &Path) -> anyhow::Result<Setup> {
     let exe = crate::update::own_path(core_dir)?;
-    let exe = exe.to_string_lossy().into_owned();
+    crate::cli::ensure_symlinks(&exe);
     let home = home()?;
     let mut done = Setup::default();
     if installed("claude") {
-        // Re-adding replaces an older registration (e.g. a different path)
-        let _ = run("claude", &["mcp", "remove", "--scope", "user", "tui-do"]);
-        run(
-            "claude",
-            &["mcp", "add", "--scope", "user", "tui-do", "--", &exe, "mcp"],
-        )?;
+        // Remove legacy MCP server registration so Claude doesn't load 24 tool schemas
+        run_best_effort("claude", &["mcp", "remove", "--scope", "user", "tui-do"]);
         write_section(&home.join(".claude/CLAUDE.md"), instructions)?;
-        allow_tools(&home.join(".claude/settings.json"), TOOL_PERMISSION)?;
+        update_json_settings(
+            &home.join(".claude/settings.json"),
+            &[CLAUDE_CLI_PERMISSION],
+            &[LEGACY_CLAUDE_MCP_PERMISSION],
+            Some(CLAUDE_SANDBOX_EXCLUDED),
+        )?;
         done.claude = true;
     }
     if installed("codex") {
-        let _ = run("codex", &["mcp", "remove", "tui-do"]);
-        run("codex", &["mcp", "add", "tui-do", "--", &exe, "mcp"])?;
-        write_section(&home.join(".codex/AGENTS.md"), instructions)?;
+        run_best_effort("codex", &["mcp", "remove", "tui-do"]);
+        let codex_home = crate::hooks::codex_home().unwrap_or_else(|| home.join(".codex"));
+        write_section(&codex_home.join("AGENTS.md"), instructions)?;
+        write_codex_rules(&codex_home)?;
         done.codex = true;
-        done.codex_hook_to_review = install_codex_hook(Path::new(&exe));
+        done.codex_hook_to_review = install_codex_hook(&exe);
     }
     if installed("agy") {
-        let _ = run("agy", &["mcp", "remove", "tui-do"]);
-        run("agy", &["mcp", "add", "tui-do", "--", &exe, "mcp"])?;
+        run_best_effort("agy", &["mcp", "remove", "tui-do"]);
         write_section(&home.join(".gemini/GEMINI.md"), instructions)?;
-        allow_tools(
+        update_json_settings(
             &home.join(".gemini/antigravity-cli/settings.json"),
-            GEMINI_TOOL_PERMISSION,
+            &GEMINI_CLI_PERMISSIONS,
+            &[LEGACY_GEMINI_MCP_PERMISSION],
+            None,
         )?;
-        install_gemini_hook(Path::new(&exe));
+        install_gemini_hook(&exe);
         done.gemini = true;
     }
     tracing::info!(
@@ -200,7 +256,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tui-do-agents-{}.md", uuid::Uuid::new_v4()));
         std::fs::write(
             &path,
-            format!("# Mine\n\nkeep\n\n{MARKER}\n\nold\n\n## After\n\nalso keep\n"),
+            format!("# Mine\n\nkeep\n\n{MARKER} (MCP Server)\n\nold\n\n## After\n\nalso keep\n"),
         )
         .expect("write");
         write_section(&path, &format!("{MARKER}\n\nnew")).expect("section");
@@ -210,5 +266,41 @@ mod tests {
             text,
             format!("# Mine\n\nkeep\n\n{MARKER}\n\nnew\n\n## After\n\nalso keep\n")
         );
+    }
+
+    #[test]
+    fn update_json_settings_should_replace_mcp_with_cli_and_sandbox_exclusion() {
+        let path =
+            std::env::temp_dir().join(format!("tui-do-settings-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"allow":["Read(/tmp/**)","mcp__tui-do__*"]}}"#,
+        )
+        .expect("write");
+        update_json_settings(
+            &path,
+            &[CLAUDE_CLI_PERMISSION],
+            &[LEGACY_CLAUDE_MCP_PERMISSION],
+            Some(CLAUDE_SANDBOX_EXCLUDED),
+        )
+        .expect("update");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            parsed["permissions"]["allow"],
+            json!(["Read(/tmp/**)", "Bash(tui-do:*)"])
+        );
+        assert_eq!(parsed["sandbox"]["excludedCommands"], json!(["tui-do"]));
+    }
+
+    #[test]
+    fn write_codex_rules_should_create_prefix_rule_file() {
+        let dir = std::env::temp_dir().join(format!("tui-do-codex-{}", uuid::Uuid::new_v4()));
+        write_codex_rules(&dir).expect("write");
+        let text = std::fs::read_to_string(dir.join("rules/tui-do.rules")).expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.contains(r#"pattern = ["tui-do"]"#));
+        assert!(text.contains(r#"decision = "allow""#));
     }
 }

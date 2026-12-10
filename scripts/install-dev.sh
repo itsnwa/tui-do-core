@@ -29,6 +29,11 @@ mkdir -p "$bin_dir" "$core_dir"
 # build runs from this one path, which macOS keeps privacy grants by.
 install -m 755 target/release/tui-do-core "$bin_dir/tui-do-core.new"
 mv -f "$bin_dir/tui-do-core.new" "$bin_dir/tui-do-core"
+ln -sf tui-do-core "$bin_dir/tui-do"
+mkdir -p "$HOME/.local/bin"
+if [ ! -e "$HOME/.local/bin/tui-do" ] || [ -L "$HOME/.local/bin/tui-do" ]; then
+  ln -sf "$bin_dir/tui-do" "$HOME/.local/bin/tui-do"
+fi
 
 label="dev.tui-do.core"
 plist="$HOME/Library/LaunchAgents/$label.plist"
