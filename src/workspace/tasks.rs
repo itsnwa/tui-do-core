@@ -16,7 +16,7 @@ use super::store::{Dir, Entry};
 use super::{Error, Result, Workspace, schedule, slug};
 use crate::format::{Document, Map, Value};
 
-const TASK_KEYS: [&str; 18] = [
+const TASK_KEYS: [&str; 19] = [
     "id",
     "title",
     "state",
@@ -30,6 +30,7 @@ const TASK_KEYS: [&str; 18] = [
     "completed",
     "created",
     "attachments",
+    "artifacts",
     "device",
     "pr",
     "autostart",
@@ -37,6 +38,71 @@ const TASK_KEYS: [&str; 18] = [
     "skipped",
 ];
 pub const STATES: [&str; 3] = ["not-started", "in-progress", "completed"];
+
+/// A published design mockup or interactive HTML artifact linked to a task.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskArtifact {
+    pub slug: String,
+    pub title: String,
+    /// External URL when hosted outside TUI-DO; omitted for workspace-stored
+    /// artifacts (served by any core at `/artifacts/t/{task}/{slug}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+}
+
+impl TaskArtifact {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let Value::Map(map) = value else {
+            return None;
+        };
+        let slug = opt_text(map.get("slug")).filter(|s| !s.is_empty())?;
+        let title = opt_text(map.get("title"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slug.clone());
+        Some(Self {
+            slug,
+            title,
+            url: opt_text(map.get("url")).filter(|s| !s.is_empty()),
+            description: opt_text(map.get("description")).filter(|s| !s.is_empty()),
+            author: opt_text(map.get("author")).filter(|s| !s.is_empty()),
+            created: opt_text(map.get("created")).filter(|s| !s.is_empty()),
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("slug".into(), self.slug.clone().into());
+        map.insert("title".into(), self.title.clone().into());
+        if let Some(url) = &self.url
+            && !url.is_empty()
+        {
+            map.insert("url".into(), url.clone().into());
+        }
+        if let Some(desc) = &self.description
+            && !desc.is_empty()
+        {
+            map.insert("description".into(), desc.clone().into());
+        }
+        if let Some(author) = &self.author
+            && !author.is_empty()
+        {
+            map.insert("author".into(), author.clone().into());
+        }
+        if let Some(created) = &self.created
+            && !created.is_empty()
+        {
+            map.insert("created".into(), created.clone().into());
+        }
+        Value::Map(map)
+    }
+}
 
 /// A task as listed. Matches the app's `TaskSummary`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -55,6 +121,9 @@ pub struct Task {
     pub completed: Option<String>,
     pub created: String,
     pub attachments: Vec<String>,
+    /// Published HTML design mockups / web artifacts linked to this task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<TaskArtifact>,
     /// The fleet device the task runs on (chosen when starting it); absent = the home machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
@@ -264,6 +333,10 @@ fn summarize(slug: &str, data: &Map) -> Task {
         created: text_or(data.get("created"), ""),
         attachments: match data.get("attachments") {
             Some(Value::Seq(items)) => items.iter().map(Value::to_js_string).collect(),
+            _ => Vec::new(),
+        },
+        artifacts: match data.get("artifacts") {
+            Some(Value::Seq(items)) => items.iter().filter_map(TaskArtifact::from_value).collect(),
             _ => Vec::new(),
         },
         device: opt_text(data.get("device")).filter(|d| !d.is_empty()),
@@ -1033,6 +1106,76 @@ impl Workspace {
         Ok(path.display().to_string())
     }
 
+    /// Add or update an artifact linked to a task (matched by `slug`).
+    pub fn upsert_artifact(&self, reference: &str, artifact: TaskArtifact) -> Result<TaskDetail> {
+        let _guard = self.writing();
+        let slug = self
+            .find_task(reference)?
+            .ok_or_else(|| Error::NotFound(format!("Task not found: \"{reference}\"")))?;
+        let doc = self.task_doc(&slug)?;
+        let mut data = doc.data;
+        let mut list = summarize(&slug, &data).artifacts;
+        if let Some(existing) = list.iter_mut().find(|a| a.slug == artifact.slug) {
+            let created = existing.created.clone();
+            *existing = artifact;
+            if existing.created.is_none() {
+                existing.created = created;
+            }
+        } else {
+            let mut item = artifact;
+            if item.created.is_none() {
+                item.created = Some(dates::now_iso());
+            }
+            list.push(item);
+        }
+        data.insert(
+            "artifacts".into(),
+            Value::Seq(list.iter().map(TaskArtifact::to_value).collect()),
+        );
+        self.write_task(&slug, &data, &doc.content)?;
+        Ok(TaskDetail {
+            task: summarize(&slug, &data),
+            description: doc.content,
+            content: None,
+        })
+    }
+
+    /// Remove an artifact linked to a task by its slug.
+    pub fn remove_artifact(
+        &self,
+        reference: &str,
+        artifact_slug: &str,
+    ) -> Result<(TaskDetail, Option<TaskArtifact>)> {
+        let _guard = self.writing();
+        let slug = self
+            .find_task(reference)?
+            .ok_or_else(|| Error::NotFound(format!("Task not found: \"{reference}\"")))?;
+        let doc = self.task_doc(&slug)?;
+        let mut data = doc.data;
+        let mut list = summarize(&slug, &data).artifacts;
+        let removed = list
+            .iter()
+            .position(|a| a.slug == artifact_slug)
+            .map(|idx| list.remove(idx));
+        if list.is_empty() {
+            data.shift_remove("artifacts");
+        } else {
+            data.insert(
+                "artifacts".into(),
+                Value::Seq(list.iter().map(TaskArtifact::to_value).collect()),
+            );
+        }
+        self.write_task(&slug, &data, &doc.content)?;
+        Ok((
+            TaskDetail {
+                task: summarize(&slug, &data),
+                description: doc.content,
+                content: None,
+            },
+            removed,
+        ))
+    }
+
     /// Delete a task with its plan and stored attachments, returning what's
     /// needed to undo it.
     pub fn delete_task(&self, slug: &str) -> Result<DeletedTask> {
@@ -1073,6 +1216,7 @@ impl Workspace {
             })
             .collect();
         let _ = std::fs::remove_dir_all(&attach_dir);
+        let _ = std::fs::remove_dir_all(self.artifacts_dir(slug));
         self.store.remove(Dir::Tasks, slug)?;
         Ok(DeletedTask {
             task,
@@ -1101,6 +1245,12 @@ impl Workspace {
             "attachments".into(),
             Value::Seq(t.attachments.iter().cloned().map(Value::String).collect()),
         );
+        if !t.artifacts.is_empty() {
+            data.insert(
+                "artifacts".into(),
+                Value::Seq(t.artifacts.iter().map(TaskArtifact::to_value).collect()),
+            );
+        }
         set_or_remove(&mut data, "at", t.at.clone().map(Value::String));
         set_or_remove(&mut data, "tz", t.tz.clone().map(Value::String));
         set_or_remove(
@@ -1226,6 +1376,7 @@ impl Workspace {
             "task": {
                 "slug": slug, "id": task.id, "title": task.title, "state": task.state, "project": task.project,
                 "due": task.due, "description": doc.content, "attachments": task.attachments,
+                "artifacts": task.artifacts,
             },
             "plan": { "slug": plan, "content": plan_content },
         }))
@@ -1774,6 +1925,67 @@ mod tests {
             at > now && at <= now + chrono::Duration::hours(6),
             "{next:?}"
         );
+        std::fs::remove_dir_all(root).expect("clean up");
+    }
+
+    #[test]
+    fn artifacts_should_upsert_update_and_remove_cleanly() {
+        let (ws, root) = workspace("artifacts");
+        let task = ws
+            .create_task(CreateTask {
+                title: "Design mockups".into(),
+                ..CreateTask::default()
+            })
+            .expect("create")
+            .task;
+
+        let first = ws
+            .upsert_artifact(
+                &task.id,
+                TaskArtifact {
+                    slug: "sidebar-v1".into(),
+                    title: "Sidebar v1".into(),
+                    url: None,
+                    description: Some("Initial concept".into()),
+                    author: Some("claude".into()),
+                    created: None,
+                },
+            )
+            .expect("upsert first")
+            .task;
+        assert_eq!(first.artifacts.len(), 1);
+        assert_eq!(first.artifacts[0].title, "Sidebar v1");
+        assert!(first.artifacts[0].created.is_some());
+
+        // Re-upserting same slug updates in place and keeps original created timestamp
+        let original_created = first.artifacts[0].created.clone();
+        let updated = ws
+            .upsert_artifact(
+                &task.slug,
+                TaskArtifact {
+                    slug: "sidebar-v1".into(),
+                    title: "Sidebar v1 (revised)".into(),
+                    url: None,
+                    description: None,
+                    author: Some("claude".into()),
+                    created: None,
+                },
+            )
+            .expect("update")
+            .task;
+        assert_eq!(updated.artifacts.len(), 1);
+        assert_eq!(updated.artifacts[0].title, "Sidebar v1 (revised)");
+        assert_eq!(updated.artifacts[0].created, original_created);
+
+        // Reload from disk to verify YAML frontmatter round-trip
+        let reloaded = ws.get_task(&task.slug).expect("reload").task;
+        assert_eq!(reloaded.artifacts, updated.artifacts);
+
+        // Removing the last artifact clears the frontmatter list cleanly
+        let (after_remove, removed) = ws.remove_artifact(&task.id, "sidebar-v1").expect("remove");
+        assert!(removed.is_some());
+        assert!(after_remove.task.artifacts.is_empty());
+
         std::fs::remove_dir_all(root).expect("clean up");
     }
 }

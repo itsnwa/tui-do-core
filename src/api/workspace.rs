@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -46,6 +46,14 @@ pub fn routes() -> axum::Router<AppState> {
             post(remove_attachment),
         )
         .route("/v0/tasks/{slug}/attachments/{index}", get(attachment_file))
+        .route(
+            "/v0/tasks/{reference}/artifacts",
+            post(publish_artifact).layer(DefaultBodyLimit::max(MAX_ATTACHMENT)),
+        )
+        .route(
+            "/v0/tasks/{slug}/artifacts/{artifact_slug}",
+            delete(delete_artifact),
+        )
         .route("/v0/tasks/{reference}/start", post(start_task))
         .route("/v0/tasks/{reference}/complete", post(complete_task))
         .route("/v0/tasks/{reference}/plan", put(write_task_plan))
@@ -478,4 +486,40 @@ async fn set_weekly_summary(
             .map(|saved| json!({ "saved": saved }))
     })
     .await
+}
+
+// --- artifacts ---
+
+async fn publish_artifact(
+    State(state): State<AppState>,
+    Path(reference): Path<String>,
+    Json(mut body): Json<crate::artifacts::PublishArtifactRequest>,
+) -> Response {
+    if body.task_id.is_empty() {
+        body.task_id = reference;
+    }
+    let workspace = Arc::clone(&state.workspace);
+    match tokio::task::spawn_blocking(move || crate::artifacts::publish(&workspace, body)).await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(msg)) if msg.starts_with("Task not found:") => error(StatusCode::NOT_FOUND, &msg),
+        Ok(Err(msg)) => error(StatusCode::BAD_REQUEST, &msg),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn delete_artifact(
+    State(state): State<AppState>,
+    Path((slug, artifact_slug)): Path<(String, String)>,
+) -> Response {
+    let workspace = Arc::clone(&state.workspace);
+    match tokio::task::spawn_blocking(move || {
+        crate::artifacts::delete(&workspace, &slug, &artifact_slug)
+    })
+    .await
+    {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(msg)) if msg.starts_with("Task not found:") => error(StatusCode::NOT_FOUND, &msg),
+        Ok(Err(msg)) => error(StatusCode::BAD_REQUEST, &msg),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
 }

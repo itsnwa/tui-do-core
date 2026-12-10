@@ -34,6 +34,18 @@ const UPDATE_PLAN: &str = "Write the plan document linked to a task: your implem
 
 It replaces the whole document, so include any existing content that still applies (start_task returns the current plan). Save your plan here before implementing, and again when it changes, so it's visible in the TUI-DO app. Only write to the task you're working on; in plan mode, save it right after the plan is approved.";
 
+const PUBLISH_ARTIFACT: &str = "Publish an HTML design mockup, interactive prototype, or visual artifact for a task. Stored right in the TUI-DO workspace (replicated across devices) and served by TUI-DO so the user can view it on Mac and iPhone, with standalone HTML export built in.
+
+Pass either:
+- `html`: complete self-contained HTML string, OR
+- `file_path`: path to a local `.html` file or directory (with `index.html` and CSS/JS/image assets), OR
+- `url`: an external URL to attach directly to the task.
+
+Reuse the same `slug` (or `title`) to update an existing artifact in place.";
+
+const DELETE_ARTIFACT: &str =
+    "Remove an artifact from a task and delete its stored files from the workspace.";
+
 const LIST_TASKS: &str = "List tasks, optionally filtered by project, state, or due date. Completed tasks are left out unless you filter by state or due date, or set include_completed. Returns task IDs in YY-NNN format (e.g. 26-058). When the user refers to 'task 58', pass '58' to other tools — it auto-resolves to the current year ('26-058').";
 
 /// One parameter: name, JSON type, description, required. A type of
@@ -188,6 +200,63 @@ pub fn definitions() -> Vec<Tool> {
                     "Full plan content (markdown). Replaces existing content.",
                     true,
                 ),
+            ],
+        ),
+        tool(
+            "publish_artifact",
+            PUBLISH_ARTIFACT,
+            &[
+                ("task_id", "string", TASK_ID, true),
+                (
+                    "title",
+                    "string",
+                    "Short descriptive title for the mockup or artifact (e.g. \"Sidebar Navigation Concept\")",
+                    true,
+                ),
+                (
+                    "slug",
+                    "string",
+                    "Optional URL slug (derived from title if omitted; reuse to update an existing artifact)",
+                    false,
+                ),
+                (
+                    "description",
+                    "string",
+                    "Optional short note describing the design or changes",
+                    false,
+                ),
+                (
+                    "author",
+                    "string",
+                    "Optional model/agent name (e.g. \"claude\", \"codex\", \"gemini\")",
+                    false,
+                ),
+                (
+                    "html",
+                    "string",
+                    "Complete HTML document for a single-file artifact",
+                    false,
+                ),
+                (
+                    "file_path",
+                    "string",
+                    "Local path to an HTML file or a directory containing index.html and assets",
+                    false,
+                ),
+                (
+                    "url",
+                    "string",
+                    "External URL to link directly to the task (instead of storing HTML in the workspace)",
+                    false,
+                ),
+            ],
+        ),
+        tool(
+            "delete_artifact",
+            DELETE_ARTIFACT,
+            &[
+                ("task_id", "string", TASK_ID, true),
+                ("slug", "string", "Artifact slug to remove", true),
             ],
         ),
         tool("list_projects", "List all projects in the workspace", &[]),
@@ -784,8 +853,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_should_be_the_original_22_tools() {
-        assert_eq!(definitions().len(), 22);
+    fn there_should_be_all_24_mcp_tools() {
+        assert_eq!(definitions().len(), 24);
     }
 
     #[test]

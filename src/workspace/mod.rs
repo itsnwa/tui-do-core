@@ -93,6 +93,10 @@ impl Workspace {
     pub fn attachments_dir(&self, task_slug: &str) -> PathBuf {
         self.root().join("attachments").join(task_slug)
     }
+
+    pub fn artifacts_dir(&self, task_slug: &str) -> PathBuf {
+        self.root().join("artifacts").join(task_slug)
+    }
 }
 
 /// An attachment's path on this machine. Attachments stored with a task are

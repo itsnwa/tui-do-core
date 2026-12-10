@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -38,7 +38,10 @@ pub fn routes(state: &AppState) -> axum::Router<AppState> {
     );
     axum::Router::new()
         .nest_service("/mcp", service)
-        .route("/v0/mcp/call", post(forwarded_call))
+        .route(
+            "/v0/mcp/call",
+            post(forwarded_call).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/v0/tasks/{slug}/claude-session",
             get(get_link).put(set_link),
@@ -63,7 +66,7 @@ async fn forwarded_call(
     let outcome = run_call(
         Arc::clone(&state.workspace),
         Arc::clone(&state.sessions),
-        state.config.get().home,
+        Arc::clone(&state.config),
         Some(Arc::clone(&state.handoffs)),
         call,
     )

@@ -26,6 +26,12 @@ fn is_change(kind: EventKind) -> bool {
 fn area_of(root: &Path, path: &Path) -> Option<&'static str> {
     let first = path.strip_prefix(root).ok()?.components().next()?;
     let name = first.as_os_str().to_str()?;
+    if name == "artifacts" {
+        return Some("artifacts");
+    }
+    if name == "attachments" {
+        return Some("attachments");
+    }
     Dir::ALL.iter().map(|d| d.name()).find(|n| *n == name)
 }
 
