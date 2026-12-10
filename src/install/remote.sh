@@ -58,6 +58,11 @@ chmod 700 "$HOME/.tui-do/core"
 # Every version runs from this one path, which macOS keeps privacy grants by
 install -m 755 "$tmp/tui-do-core-$target/tui-do-core" "$HOME/.tui-do/bin/tui-do-core.new"
 mv -f "$HOME/.tui-do/bin/tui-do-core.new" "$HOME/.tui-do/bin/tui-do-core"
+ln -sf tui-do-core "$HOME/.tui-do/bin/tui-do"
+mkdir -p "$HOME/.local/bin"
+if [ ! -e "$HOME/.local/bin/tui-do" ] || [ -L "$HOME/.local/bin/tui-do" ]; then
+  ln -sf "$HOME/.tui-do/bin/tui-do" "$HOME/.local/bin/tui-do"
+fi
 
 say "Starting the service"
 shell="${SHELL:-/bin/sh}"

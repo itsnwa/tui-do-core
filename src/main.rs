@@ -69,10 +69,26 @@ fn load_token(dir: &Path) -> anyhow::Result<String> {
     Ok(token)
 }
 
+fn invoked_as_cli() -> bool {
+    std::env::args_os()
+        .next()
+        .and_then(|arg| Path::new(&arg).file_name().map(|n| n == "tui-do"))
+        .unwrap_or(false)
+}
+
 fn main() -> anyhow::Result<()> {
-    // These two outlive the core that starts them, and stay out of the runtime
+    if invoked_as_cli() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        return tui_do_core::cli::run(&args, &core_dir()?, DEFAULT_ADDR);
+    }
+    // These outlive the core that starts them, or are fast one-shot commands,
+    // so they stay out of the multi-threaded runtime
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.first().and_then(|command| command.to_str()) {
+        Some("cli") => {
+            let cli_args: Vec<String> = std::env::args().skip(2).collect();
+            tui_do_core::cli::run(&cli_args, &core_dir()?, DEFAULT_ADDR)
+        }
         Some("hold") => {
             let [_, socket] = &args[..] else {
                 anyhow::bail!("usage: tui-do-core hold <socket>");
@@ -215,6 +231,9 @@ async fn serve() -> anyhow::Result<()> {
         }
     }
     let exe = update::own_path(&dir)?;
+    if update::restarts_itself() {
+        tui_do_core::cli::ensure_symlinks(&exe);
+    }
     let hooks = hooks::Hooks::prepare(&dir.join("claude-hooks"), &exe)?;
     // An installed core keeps Codex's and Antigravity's copy of the hook pointing at itself.
     // One run by hand (a test, a build) leaves the user's agents alone.

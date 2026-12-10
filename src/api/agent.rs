@@ -27,13 +27,6 @@ use crate::workspace::tasks::{Task, UpdateTask};
 /// How long to wait for the shell's first output before typing anyway.
 const SHELL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Gives Codex the TUI-DO tools on another machine: that machine's own
-/// `tui-do-core mcp`, which forwards to the home core. `$HOME` is expanded there.
-const CODEX_MACHINE_TOOLS: &str = concat!(
-    r#" -c 'mcp_servers.tui-do.command="sh"'"#,
-    r#" -c 'mcp_servers.tui-do.args=["-c", "exec \"$HOME/.tui-do/bin/tui-do-core\" mcp"]'"#,
-);
-
 /// How Codex is started: without its shared background server, where it has
 /// that. The server runs every session's hooks and `notify` command in its
 /// own environment (whichever shell started it first), not the session's,
@@ -288,7 +281,7 @@ fn launch(
     req: &StartAgent,
     name: &str,
     prompt: &str,
-    remote: bool,
+    _remote: bool,
     resume: Option<&SessionLink>,
 ) -> String {
     let model = req
@@ -322,9 +315,6 @@ fn launch(
         }
         Agent::Codex => {
             let mut cmd = String::from(CODEX);
-            if remote {
-                cmd += CODEX_MACHINE_TOOLS;
-            }
             cmd += CODEX_NOTIFY;
             if let Some(link) = resume {
                 return format!(
@@ -966,10 +956,10 @@ mod tests {
     }
 
     #[test]
-    fn codex_on_a_machine_should_get_the_tools_and_effort() {
+    fn codex_on_a_machine_should_pass_model_and_effort() {
         let req = request(Some("gpt-6"), Some("high"), None, false);
         let cmd = command(&Agent::Codex, &req, "t", "26-001", true, None, None);
-        assert!(cmd.starts_with(&format!("{CODEX} -c 'mcp_servers.tui-do.command=\"sh\"'")));
+        assert!(cmd.starts_with(&format!("{CODEX}{CODEX_NOTIFY}")));
         assert!(cmd.ends_with(
             " --model 'gpt-6' -c 'model_reasoning_effort=\"high\"' \"Start working on task 26-001\""
         ));

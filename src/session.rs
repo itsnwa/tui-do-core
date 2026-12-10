@@ -556,6 +556,22 @@ impl Registry {
         };
         let clear_env = !req.env.is_empty();
         let mut env: BTreeMap<String, String> = req.env.into_iter().collect();
+        // Ensure `tui-do` (beside `tui-do-core`) is on PATH in every spawned session.
+        if let Some(bin_dir) = self.exe.parent().and_then(|p| p.to_str()) {
+            let current = env
+                .get("PATH")
+                .cloned()
+                .or_else(|| (!clear_env).then(|| std::env::var("PATH").ok()).flatten())
+                .unwrap_or_default();
+            if !current.split(':').any(|entry| entry == bin_dir) {
+                let next = if current.is_empty() {
+                    bin_dir.to_string()
+                } else {
+                    format!("{bin_dir}:{current}")
+                };
+                env.insert("PATH".to_string(), next);
+            }
+        }
         let state_file = if hooks::reports_state(req.agent.as_deref()) {
             let (hook_env, state_file) = self.hooks.env_for(&req.id, &self.exe);
             env.extend(hook_env);
