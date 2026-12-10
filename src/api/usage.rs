@@ -29,6 +29,7 @@ async fn local(state: &AppState) -> Report {
     Report {
         claude: report.claude.from_machine(&name),
         codex: report.codex.from_machine(&name),
+        gemini: report.gemini.from_machine(&name),
     }
 }
 
@@ -58,6 +59,7 @@ async fn everywhere(State(state): State<AppState>) -> Response {
                 Some(Report {
                     claude: report.claude.from_machine(&device.name),
                     codex: report.codex.from_machine(&device.name),
+                    gemini: report.gemini.from_machine(&device.name),
                 })
             }
         });
@@ -68,11 +70,13 @@ async fn everywhere(State(state): State<AppState>) -> Response {
         .fold(mine, |best, other| Report {
             claude: freshest(best.claude, other.claude),
             codex: freshest(best.codex, other.codex),
+            gemini: freshest(best.gemini, other.gemini),
         });
     let now = now_millis();
     Json(Report {
         claude: report.claude.aged(now),
         codex: report.codex.aged(now),
+        gemini: report.gemini.aged(now),
     })
     .into_response()
 }
