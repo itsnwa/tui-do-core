@@ -11,6 +11,7 @@
 
 mod activity;
 mod agent;
+mod artifacts;
 mod assistant;
 mod clients;
 mod dictation;
@@ -124,8 +125,10 @@ pub fn router(state: AppState) -> Router {
         .merge(media::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), guard_writes))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+    let artifact_routes = artifacts::routes(&state);
     Router::new()
         .route("/v0/health", get(health))
+        .merge(artifact_routes)
         .merge(authed)
         .with_state(state)
 }

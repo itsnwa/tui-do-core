@@ -19,13 +19,14 @@ use serde::{Deserialize, Serialize};
 use crate::fleet::Device;
 
 /// The workspace folders that are copied.
-pub const AREAS: [&str; 6] = [
+pub const AREAS: [&str; 7] = [
     "projects",
     "tasks",
     "plans",
     "daily",
     "weekly",
     "attachments",
+    "artifacts",
 ];
 
 /// How many bytes of files go in one batch (a larger file goes alone).

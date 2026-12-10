@@ -21,7 +21,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ConfigStore, HomeLink};
+use crate::config::ConfigStore;
 use crate::handoff::{Handoffs, completed_task};
 use crate::links::{SessionLink, TaskSessions};
 use crate::workspace::shared::SharedWorkspace;
@@ -75,11 +75,12 @@ async fn forward_call(
 pub async fn run_call(
     workspace: Arc<SharedWorkspace>,
     sessions: Arc<TaskSessions>,
-    home: Option<HomeLink>,
+    config: Arc<ConfigStore>,
     handoffs: Option<Arc<Handoffs>>,
     call: ForwardedCall,
 ) -> CallOutcome {
-    if let Some(home) = home {
+    let cfg = config.get();
+    if let Some(home) = cfg.home {
         let mut outcome =
             forward_call(&reqwest::Client::new(), &home.address, &home.token, &call).await;
         // Attachments are read from this machine's copy of the workspace
@@ -94,6 +95,53 @@ pub async fn run_call(
         return CallOutcome::Error(
             "The TUI-DO home is moving to another machine; try again in a moment.".into(),
         );
+    }
+    if call.name == "publish_artifact" {
+        let req: crate::artifacts::PublishArtifactRequest =
+            match serde_json::from_value(serde_json::Value::Object(call.arguments)) {
+                Ok(req) => req,
+                Err(err) => return CallOutcome::Error(format!("Invalid arguments: {err}")),
+            };
+        let ws = Arc::clone(&workspace);
+        return match tokio::task::spawn_blocking(move || crate::artifacts::publish(&ws, req)).await
+        {
+            Ok(Ok(result)) => match serde_json::to_value(result) {
+                Ok(val) => CallOutcome::Result(val),
+                Err(err) => CallOutcome::Error(err.to_string()),
+            },
+            Ok(Err(err)) => CallOutcome::Error(err),
+            Err(err) => CallOutcome::Error(err.to_string()),
+        };
+    }
+    if call.name == "delete_artifact" {
+        let task_id = match call
+            .arguments
+            .get("task_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(v) => v.to_string(),
+            None => return CallOutcome::Error("Invalid arguments: task_id is required".into()),
+        };
+        let slug = match call
+            .arguments
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(v) => v.to_string(),
+            None => return CallOutcome::Error("Invalid arguments: slug is required".into()),
+        };
+        let ws = Arc::clone(&workspace);
+        return match tokio::task::spawn_blocking(move || {
+            crate::artifacts::delete(&ws, &task_id, &slug)
+        })
+        .await
+        {
+            Ok(Ok(val)) => CallOutcome::Result(val),
+            Ok(Err(err)) => CallOutcome::Error(err),
+            Err(err) => CallOutcome::Error(err.to_string()),
+        };
     }
     let Some(ws) = workspace.current() else {
         return CallOutcome::Error(
@@ -201,7 +249,12 @@ impl TuiDoMcp {
         )
     }
 
-    async fn call(&self, name: String, arguments: JsonObject) -> CallOutcome {
+    async fn call(&self, name: String, mut arguments: JsonObject) -> CallOutcome {
+        if name == "publish_artifact"
+            && let Err(err) = crate::artifacts::inline_file_path_arg(&mut arguments)
+        {
+            return CallOutcome::Error(err);
+        }
         match &self.backend {
             Backend::Local {
                 workspace,
@@ -218,7 +271,7 @@ impl TuiDoMcp {
                 run_call(
                     Arc::clone(workspace),
                     Arc::clone(sessions),
-                    config.get().home,
+                    Arc::clone(config),
                     Some(Arc::clone(handoffs)),
                     call,
                 )
