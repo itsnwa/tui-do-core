@@ -440,8 +440,35 @@ async fn a_core_started_through_a_link_should_put_itself_in_place() {
     assert!(setup.status().is_success(), "{}", setup.status());
     let done: serde_json::Value = setup.json().await.expect("json");
     let calls = std::fs::read_to_string(&calls).expect("claude was called");
-    let registered = format!("tui-do -- {} mcp", installed.display());
-    assert!(calls.contains(&registered), "{calls}");
+    assert!(calls.contains("mcp remove --scope user tui-do"), "{calls}");
+    assert!(calls.contains("mcp remove tui-do"), "{calls}");
+
+    // The tui-do CLI symlink is created beside the settled binary and in ~/.local/bin
+    let cli_link = installed.with_file_name("tui-do");
+    assert_eq!(
+        std::fs::read_link(&cli_link).expect("tui-do link"),
+        std::path::Path::new("tui-do-core")
+    );
+    assert_eq!(
+        std::fs::read_link(dir.0.join(".local/bin/tui-do")).expect("local bin link"),
+        cli_link
+    );
+
+    // Claude settings allow the tui-do CLI and Codex gets its execpolicy rule
+    let claude_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.0.join(".claude/settings.json")).expect("claude settings"),
+    )
+    .expect("json");
+    assert_eq!(
+        claude_settings["permissions"]["allow"],
+        serde_json::json!(["Bash(tui-do:*)"])
+    );
+    let codex_rules =
+        std::fs::read_to_string(dir.0.join(".codex/rules/tui-do.rules")).expect("codex rules");
+    assert!(
+        codex_rules.contains(r#"pattern = ["tui-do"]"#),
+        "{codex_rules}"
+    );
 
     // Codex gets the hook its sessions report with, to review before it runs
     assert_eq!(done["codexHookToReview"], true);
