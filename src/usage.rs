@@ -1,5 +1,6 @@
 //! How much of their plans the coding agents on this machine have used:
-//! Claude's and Codex's 5-hour and weekly limits, for clients to show.
+//! Claude's, Codex's, and Antigravity's 5-hour and weekly limits, for clients
+//! to show.
 //!
 //! - Claude, two ways, the newer wins:
 //!   - its status line. The sessions TUI-DO starts run `tui-do-core
@@ -11,6 +12,8 @@
 //!     the status line tells.
 //! - Codex: its ChatGPT login (`auth.json`), asking ChatGPT. Codex refreshes
 //!   that login itself.
+//! - Antigravity (`agy`): `agy usage --json`, using its own cached subscription
+//!   login.
 //!
 //! Neither of the services asked is documented; whatever they answer that
 //! isn't understood reads as no usage.
@@ -134,23 +137,34 @@ pub fn freshest(a: Usage, b: Usage) -> Usage {
     }
 }
 
+fn default_gemini_unavailable() -> Usage {
+    Usage::unavailable("update this machine's core to see antigravity usage")
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub claude: Usage,
     pub codex: Usage,
+    #[serde(default = "default_gemini_unavailable")]
+    pub gemini: Usage,
 }
 
 /// This machine's usage.
 pub async fn here(core_dir: &Path) -> Report {
-    let (account, codex) = tokio::join!(
+    let (account, codex, gemini) = tokio::join!(
         cached(&CLAUDE, claude_account),
-        cached(&CODEX, codex_account)
+        cached(&CODEX, codex_account),
+        cached(&GEMINI, gemini_account)
     );
     let claude = match status_line_record(core_dir) {
         Some(recorded) => freshest(account, recorded.on_plan(claude_plan())),
         None => account,
     };
-    Report { claude, codex }
+    Report {
+        claude,
+        codex,
+        gemini,
+    }
 }
 
 // ── Caching ────────────────────────────────────────────────────
@@ -159,6 +173,7 @@ type Cache = tokio::sync::Mutex<Option<(Instant, Duration, Usage)>>;
 
 static CLAUDE: Cache = tokio::sync::Mutex::const_new(None);
 static CODEX: Cache = tokio::sync::Mutex::const_new(None);
+static GEMINI: Cache = tokio::sync::Mutex::const_new(None);
 /// Claude's plan, as its login last said: also when the token had expired.
 static CLAUDE_PLAN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -495,6 +510,130 @@ fn window_label(seconds: i64) -> String {
     }
 }
 
+// ── Antigravity (Gemini) ───────────────────────────────────────
+
+async fn gemini_account() -> Usage {
+    let mut cmd = tokio::process::Command::new("agy");
+    cmd.args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    // Keep subscription auth rather than an API key or Vertex env override
+    for var in [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    ] {
+        cmd.env_remove(var);
+    }
+    let output = match tokio::time::timeout(REQUEST_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Usage::unavailable("antigravity isn't installed");
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("gemini usage: {err:#}");
+            return Usage::unavailable("couldn't run antigravity");
+        }
+        Err(_) => return Usage::unavailable("antigravity timed out"),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success()
+        && let Some(usage) = gemini_usage(&stdout, now_millis())
+    {
+        return usage;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    if combined.contains("authentication")
+        || combined.contains("not logged in")
+        || combined.contains("unauthenticated")
+        || combined.contains("sign in")
+    {
+        return Usage::unavailable("not signed in to antigravity");
+    }
+    Usage::unavailable("antigravity's usage wasn't understood")
+}
+
+/// `agy usage --json`: `command.data.groups[].buckets[]`, each with
+/// `window` (`"5h"` / `"weekly"`), `remaining_fraction` (0–1) and optional
+/// RFC 3339 `reset_time`.
+fn gemini_usage(body: &str, now: i64) -> Option<Usage> {
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    let json: Value = serde_json::from_str(&body[start..=end]).ok()?;
+    if json["status"].as_str() != Some("SUCCESS") {
+        return None;
+    }
+    let groups = json["command"]["data"]["groups"].as_array()?;
+    let primary = groups
+        .iter()
+        .find(|g| {
+            g["name"]
+                .as_str()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("gemini"))
+        })
+        .or_else(|| groups.first())?;
+    let buckets = primary["buckets"].as_array()?;
+    let parse_bucket = |bucket: &Value, label: &str| -> Option<Window> {
+        let remaining = bucket["remaining_fraction"].as_f64()?;
+        let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+        let resets_at = bucket["reset_time"].as_str().and_then(|at| {
+            chrono::DateTime::parse_from_rfc3339(at)
+                .ok()
+                .map(|at| at.timestamp_millis())
+        });
+        Some(Window {
+            label: label.to_string(),
+            used_percent: used,
+            resets_at,
+        })
+    };
+    let mut windows = Vec::new();
+    for (window_key, label) in [("5h", "5-hour"), ("weekly", "weekly")] {
+        if let Some(bucket) = buckets
+            .iter()
+            .find(|b| b["window"].as_str() == Some(window_key))
+            && let Some(window) = parse_bucket(bucket, label)
+        {
+            windows.push(window);
+        }
+    }
+    // Include any non-Gemini group (e.g. Claude/GPT quota in Antigravity) if used
+    for group in groups {
+        if std::ptr::eq(group, primary) {
+            continue;
+        }
+        let Some(other_buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        for (window_key, label) in [("5h", "5h other"), ("weekly", "wk other")] {
+            if let Some(bucket) = other_buckets
+                .iter()
+                .find(|b| b["window"].as_str() == Some(window_key))
+                && let Some(window) = parse_bucket(bucket, label)
+                && window.used_percent >= 0.5
+            {
+                windows.push(window);
+            }
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(Usage::Ok {
+        plan: None,
+        as_of: now,
+        source: Source::Account,
+        machine: None,
+        windows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +704,38 @@ mod tests {
     #[test]
     fn chatgpt_usage_without_limits_should_give_nothing() {
         assert!(codex_usage(r#"{"plan_type":"free","rate_limit":null}"#, 1).is_none());
+    }
+
+    #[test]
+    fn antigravity_usage_should_convert_remaining_fraction_and_order_windows() {
+        let body = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.84,"reset_time":"2026-12-16T22:00:20Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.42,"reset_time":"2026-12-10T03:00:20Z"}
+            ]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},
+                {"id":"3p-5h","window":"5h","remaining_fraction":0.75}
+            ]}
+        ]}}}"#;
+        let Some(Usage::Ok { windows, .. }) = gemini_usage(body, 1) else {
+            panic!("no usage");
+        };
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].label, "5-hour");
+        assert!((windows[0].used_percent - 58.0).abs() < 0.01);
+        assert!(windows[0].resets_at.is_some());
+        assert_eq!(windows[1].label, "weekly");
+        assert!((windows[1].used_percent - 16.0).abs() < 0.01);
+        assert_eq!(windows[2].label, "5h other");
+        assert!((windows[2].used_percent - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn report_without_gemini_from_older_core_should_still_deserialize() {
+        let raw = r#"{"claude":{"status":"unavailable","reason":"no"},"codex":{"status":"unavailable","reason":"no"}}"#;
+        let report: Report = serde_json::from_str(raw).expect("report");
+        assert!(matches!(report.gemini, Usage::Unavailable { .. }));
     }
 
     #[test]
