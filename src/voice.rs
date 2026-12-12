@@ -57,6 +57,24 @@ const WORKSPACE_TOOLS: [&str; 6] = [
 /// The Assistant's tools it gets.
 const ASSISTANT_TOOLS: [&str; 3] = ["list_sessions", "read_session", "start_agent"];
 
+/// The tools a question asked from a locked phone gets: reading, and
+/// adding a task (as Siri's Add a Task does), but nothing that changes or
+/// starts anything, since whoever holds the phone can ask.
+const LOCKED_TOOLS: [&str; 7] = [
+    "agenda",
+    "list_tasks",
+    "get_task",
+    "list_projects",
+    "list_sessions",
+    "read_session",
+    "create_task",
+];
+
+/// Whether a question from a locked phone may run a tool.
+pub fn allowed_when_locked(name: &str) -> bool {
+    LOCKED_TOOLS.contains(&name)
+}
+
 /// Where a tool runs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -93,6 +111,14 @@ fn spoken_description(name: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+/// The tools a question from a locked phone gets, as OpenAI function tools.
+pub fn locked_definitions() -> Vec<Value> {
+    definitions()
+        .into_iter()
+        .filter(|d| d["name"].as_str().is_some_and(allowed_when_locked))
+        .collect()
 }
 
 /// The tools, as OpenAI function tools.
@@ -475,6 +501,7 @@ pub async fn ask<F, Fut>(
     instructions: String,
     question: &str,
     previous: Option<&str>,
+    tools: Vec<Value>,
     run: F,
 ) -> anyhow::Result<Answer>
 where
@@ -489,7 +516,7 @@ where
             "reasoning": { "effort": "low" },
             "instructions": instructions,
             "input": input,
-            "tools": definitions(),
+            "tools": tools,
             "max_output_tokens": 2048,
             "store": true,
             "service_tier": "priority",
@@ -572,6 +599,23 @@ mod tests {
         assert_eq!(tool("publish_artifact"), None);
         assert_eq!(tool("start_agent"), Some(Tool::Assistant));
         assert_eq!(tool("list_tasks"), Some(Tool::Workspace));
+    }
+
+    #[test]
+    fn a_locked_phone_should_only_read_and_add_tasks() {
+        let names: Vec<String> = locked_definitions()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names.len(), LOCKED_TOOLS.len());
+        for name in [
+            "start_agent",
+            "complete_task",
+            "update_task",
+            "ask_assistant",
+        ] {
+            assert!(!allowed_when_locked(name), "{name}");
+        }
     }
 
     #[test]
