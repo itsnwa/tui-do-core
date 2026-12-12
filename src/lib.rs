@@ -35,4 +35,5 @@ pub mod update;
 pub mod uploads;
 pub mod usage;
 mod utf8;
+pub mod voice;
 pub mod workspace;

@@ -117,6 +117,11 @@ pub fn command(continue_conversation: bool) -> String {
     cmd
 }
 
+/// `text` as one word for the shell, in single quotes.
+pub fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +146,12 @@ mod tests {
             project_key(Path::new("/home/me/.tui-do/assistant")),
             "-home-me--tui-do-assistant"
         );
+    }
+
+    #[test]
+    fn a_prompt_should_reach_claude_as_one_word() {
+        assert_eq!(shell_quoted("what's up"), "'what'\\''s up'");
+        assert_eq!(shell_quoted("$HOME `x`"), "'$HOME `x`'");
     }
 
     #[test]

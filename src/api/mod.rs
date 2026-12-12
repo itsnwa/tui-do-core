@@ -25,6 +25,7 @@ mod notifications;
 mod scheduler;
 mod update;
 mod usage;
+mod voice;
 mod workspace;
 
 use std::collections::HashSet;
@@ -120,6 +121,7 @@ pub fn router(state: AppState) -> Router {
         .merge(handoff::routes())
         .merge(update::routes())
         .merge(usage::routes())
+        .merge(voice::routes())
         .merge(notifications::routes())
         .merge(mcp::routes(&state))
         .merge(media::routes())

@@ -437,6 +437,18 @@ A new task (`writing: "task"`) comes back as its `title` and `description` (`""`
 
 The key is kept in `dictation.json` in the core's folder (`0600`); a new home gets a copy when the home moves. Requests go through `curl`. The core logs how long each step took (`transcribe_ms`, `tidy_ms`).
 
+## Voice
+
+Talking to TUI-DO out loud (the phone's voice screen and CarPlay) and asking through Siri, with the same OpenAI key, on the home only (`409` elsewhere, and `409` with a message to say aloud when there's no key). Cores 0.3.44 and later.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| `POST` | `/v0/voice/session` | `{ tz?, language?, task? }` | `{ secret, expiresAt, model }`: a client secret for OpenAI's Realtime API (`gpt-realtime-2`), good for 10 minutes. The client opens `wss://api.openai.com/v1/realtime?model=<model>` with `Authorization: Bearer <secret>` and streams 24 kHz PCM16 both ways. The session it opens already has the instructions (the date and time in `tz`, the projects, what's overdue, due today, in progress and coming up, and `task` when the conversation is about one), semantic VAD, transcription in `language`, the voice and the tools. |
+| `POST` | `/v0/voice/tool` | `{ name, arguments, tz? }` | The tool's output, to send back as the call's `function_call_output`; `{ error }` when it failed (still `200`). |
+| `POST` | `/v0/voice/ask` | `{ text, previous?, tz?, language?, task? }` | `{ answer, responseId }`: a short answer for Siri to say, from `gpt-6-luna` with the same tools, run here. `previous`: an earlier `responseId`, to follow up on it. |
+
+The tools are the MCP tools `list_tasks`, `get_task`, `create_task`, `update_task`, `complete_task` and `list_projects`, the Assistant's `list_sessions`, `read_session` and `start_agent`, `agenda` (open tasks overdue, due today, in progress, and due in the next 7 days, in `tz`) and `ask_assistant` (`{ request }`: typed into the [Assistant](#the-assistant)'s conversation, which is started with it when it isn't running). Listed tasks come back briefly and long texts are cut at 4000 characters.
+
 # Coding agents
 
 | Method | Path | Body | Response |

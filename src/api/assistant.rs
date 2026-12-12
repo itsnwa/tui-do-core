@@ -79,17 +79,34 @@ async fn start(State(state): State<AppState>, Json(req): Json<Start>) -> Respons
             "cols and rows must be greater than zero",
         );
     }
-    let running = state.registry.info(SESSION_ID).filter(|s| s.alive);
-    if let Some(session) = running.as_ref().filter(|_| !req.fresh) {
-        return Json(json!({
+    match launch(&state, req.fresh, req.cols, req.rows, None).await {
+        Ok((session, started)) => Json(json!({
             "session": session,
             "device": config.device_id,
-            "started": false,
+            "started": started,
         }))
-        .into_response();
+        .into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+/// Start the Assistant (a fresh conversation when `fresh`), or keep the
+/// one that's running; with `prompt`, what it's asked first. The session,
+/// and whether it was started.
+async fn launch(
+    state: &AppState,
+    fresh: bool,
+    cols: u16,
+    rows: u16,
+    prompt: Option<&str>,
+) -> Result<(Value, bool), String> {
+    let config = state.config.get();
+    let running = state.registry.info(SESSION_ID).filter(|s| s.alive);
+    if let Some(session) = running.as_ref().filter(|_| !fresh) {
+        return Ok((json!(session), false));
     }
     if running.is_some() {
-        end(&state).await;
+        end(state).await;
     }
 
     let folder = assistant::folder(&state.core_dir);
@@ -104,8 +121,8 @@ async fn start(State(state): State<AppState>, Json(req): Json<Start>) -> Respons
     };
     let earlier = match prepared {
         Ok(Ok(earlier)) => earlier,
-        Ok(Err(err)) => return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
-        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Ok(Err(err)) => return Err(format!("{err:#}")),
+        Err(err) => return Err(err.to_string()),
     };
     // Subscribe before the session exists, so its first output isn't missed
     let events = state.registry.subscribe();
@@ -114,16 +131,18 @@ async fn start(State(state): State<AppState>, Json(req): Json<Start>) -> Respons
         argv: Vec::new(),
         cwd: Some(folder.display().to_string()),
         env: Default::default(),
-        cols: req.cols,
-        rows: req.rows,
+        cols,
+        rows,
         agent: Some("claude".into()),
         labels: [(assistant::ROLE_LABEL.into(), assistant::ROLE.into())].into(),
     };
-    let session = match agent::spawn_session(&state, None, spawn).await {
-        Ok(session) => session,
-        Err(err) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
-    };
-    let command = assistant::command(earlier && !req.fresh);
+    let session = agent::spawn_session(state, None, spawn)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    let mut command = assistant::command(earlier && !fresh);
+    if let Some(prompt) = prompt {
+        command = format!("{command} {}", assistant::shell_quoted(prompt));
+    }
     tokio::spawn(agent::type_when_ready(
         state.clone(),
         None,
@@ -131,13 +150,34 @@ async fn start(State(state): State<AppState>, Json(req): Json<Start>) -> Respons
         command,
         events,
     ));
-    tracing::info!(fresh = req.fresh, "assistant started");
-    Json(json!({
-        "session": session,
-        "device": config.device_id,
-        "started": true,
-    }))
-    .into_response()
+    tracing::info!(fresh, asked = prompt.is_some(), "assistant started");
+    Ok((json!(session), true))
+}
+
+/// Ask the Assistant something: typed into its conversation when it's
+/// running (pasted, then Enter, as the app sends a message), or what it's
+/// started with. Only on the home.
+pub(super) async fn ask(state: &AppState, request: &str) -> Result<bool, String> {
+    if !state.config.get().is_home() {
+        return Err("The Assistant runs on the TUI-DO home, and this machine isn't it.".into());
+    }
+    let request = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    if request.is_empty() {
+        return Err("There was nothing to ask the Assistant.".into());
+    }
+    let running = state.registry.info(SESSION_ID).is_some_and(|s| s.alive);
+    if !running {
+        launch(state, false, 120, 40, Some(&request)).await?;
+        return Ok(true);
+    }
+    let pasted = format!("\u{1b}[200~{request}\u{1b}[201~");
+    if !state.registry.input(SESSION_ID, pasted.into_bytes()) {
+        return Err("The Assistant's session ended; try again.".into());
+    }
+    // Enter on its own, a moment later, so it isn't taken as part of the paste
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    state.registry.input(SESSION_ID, b"\r".to_vec());
+    Ok(false)
 }
 
 /// End the running Assistant, and wait until it has.
