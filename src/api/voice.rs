@@ -190,6 +190,9 @@ struct Question {
     /// The answer this one follows up on.
     #[serde(default)]
     previous: Option<String>,
+    /// Asked from a locked phone: only the tools that read or add a task.
+    #[serde(default)]
+    locked: bool,
     #[serde(flatten)]
     opening: Opening,
 }
@@ -206,20 +209,31 @@ async fn ask(State(state): State<AppState>, Json(question): Json<Question>) -> R
     }
     let instructions = voice::instructions(&context(&state, &question.opening), Mode::Siri);
     let tz = question.opening.tz.clone();
+    let locked = question.locked;
+    let tools = if locked {
+        voice::locked_definitions()
+    } else {
+        voice::definitions()
+    };
     let runner = |call: Call| {
         let state = state.clone();
         let tz = tz.clone();
-        async move { run(&state, &call.name, call.arguments, tz.as_deref()).await }
+        async move {
+            if locked && !voice::allowed_when_locked(&call.name) {
+                return json!({ "error": "That needs the phone unlocked; ask again once it is." });
+            }
+            run(&state, &call.name, call.arguments, tz.as_deref()).await
+        }
     };
-    match voice::ask(
+    let asked = voice::ask(
         &key,
         instructions,
         text,
         question.previous.as_deref(),
+        tools,
         runner,
-    )
-    .await
-    {
+    );
+    match asked.await {
         Ok(answer) => Json(json!({
             "answer": answer.text,
             "responseId": answer.response_id,
