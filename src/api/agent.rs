@@ -450,6 +450,7 @@ pub(crate) async fn start_agent(
         return Ok(json!({
             "session": running,
             "device": device.as_ref().map_or(own_id.as_str(), |d| d.id.as_str()),
+            "task": { "id": task.id, "title": task.title },
             "started": false,
         }));
     }
@@ -545,6 +546,7 @@ pub(crate) async fn start_agent(
         "session": session,
         "device": target.id,
         "path": path,
+        "task": { "id": task.id, "title": task.title },
         "started": true,
     }))
 }

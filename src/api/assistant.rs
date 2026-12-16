@@ -438,6 +438,61 @@ fn agent_request(args: &Args, device: Option<String>) -> Result<StartAgent, Stri
     ))
 }
 
+/// Start an agent on another task for a task's own agent (`tui-do
+/// start-agent`), so the work gets that task's terminal and not the one the
+/// agent happens to be in. Only on the home.
+pub(super) async fn start_agent_from_task(
+    state: &AppState,
+    mut args: JsonObject,
+) -> crate::mcp::CallOutcome {
+    use crate::mcp::CallOutcome;
+    // Held until the agent is started, so a move of the home waits for it
+    let _writing = state.workspace.writing().await;
+    if state.workspace.is_frozen() {
+        return CallOutcome::Error(
+            "The TUI-DO home is moving to another machine; try again in a moment.".into(),
+        );
+    }
+    let from = Args(args.clone()).opt("from_session");
+    if let (Some(from), Some(reference)) = (&from, Args(args.clone()).opt("task_id")) {
+        let ws = state.workspace.current();
+        let found = tokio::task::spawn_blocking(move || {
+            ws.and_then(|ws| ws.find_task(&reference).ok().flatten())
+        })
+        .await;
+        if found.is_ok_and(|slug| slug.as_ref() == Some(from)) {
+            return CallOutcome::Error(
+                "This terminal is already that task's. Run `tui-do start` to work on it here."
+                    .into(),
+            );
+        }
+    }
+    // The same kind of agent as the one asking, unless it says another
+    if Args(args.clone()).opt("agent").is_none()
+        && let Some(agent) = from.and_then(|from| session_agent(state, &from))
+    {
+        args.insert("agent".into(), agent.into());
+    }
+    match start_agent(state, &Args(args)).await {
+        Ok(value) => CallOutcome::Result(value),
+        Err(message) => CallOutcome::Error(message),
+    }
+}
+
+/// The kind of agent in a live session, wherever in the fleet it runs.
+fn session_agent(state: &AppState, session: &str) -> Option<String> {
+    if let Some(own) = state.registry.info(session).filter(|s| s.alive) {
+        return own.agent;
+    }
+    state
+        .activity
+        .fleet_sessions()
+        .into_iter()
+        .find(|s| s["id"] == session && s["alive"] == true)?["agent"]
+        .as_str()
+        .map(str::to_string)
+}
+
 async fn start_agent(state: &AppState, args: &Args) -> Result<Value, String> {
     let task = args.req("task_id")?;
     let device = match args.opt("machine") {

@@ -357,6 +357,8 @@ These take a short ID or slug and answer like the TUI-DO MCP tools (business err
 
 The core is also the TUI-DO MCP server: 24 tools (`start_task`, `update_plan`, `complete_task`, `publish_artifact`, `delete_artifact`, `list_tasks`, `get_task`, `create_task`, `update_task`, `delete_task`, projects, plans, daily notes, weekly updates) with the same names, descriptions and parameters as the original Node server, so existing agent instructions keep working. Results are JSON text; business errors (unknown task, `PROJECT_MISMATCH`, `SUMMARY_REQUIRED`) are normal results with an `error` or `warning` field. `create_task` and `update_task` also take a schedule: `at`, `timezone` and `autostart` (with snake_case keys: `agent`, `model`, `effort`, `permission_mode`, `device`, `complete_on_its_own`), as in [Scheduled tasks](#scheduled-tasks). An agent can't schedule runs that ask for less permission than it does: `permission_mode` is `default` or `plan`, and `yolo` is refused. You set those in the app (`POST`/`PATCH /v0/tasks`).
 
+`tui-do start-agent <id>` is for a task's own agent too (cores 0.3.46 and later): `POST /v0/mcp/call` with `start_agent` starts an agent on another task in that task's own session, like [`POST /v0/tasks/{ref}/agent`](#coding-agents), and the home runs it. Without `agent` it's the same kind as the one in `from_session`, the session the CLI is called from; `permission_mode` is `default` or `plan`. `start_task` takes `from_session` as well: in another task's session it starts nothing and answers `{ "warning": "OTHER_TASKS_TERMINAL", "message", "task", "terminal" }`. `tui-do start <id> --here` leaves it out. MCP clients don't see either.
+
 Two ways in:
 
 - **stdio** — register `tui-do-core mcp` as the server command (e.g. in `~/.claude.json`: `{"command": "/Users/me/.tui-do/bin/tui-do-core", "args": ["mcp"]}`). It forwards every call to the running core. When Claude Code launches it, it also passes along which Claude session that is, so `start_task` links the task to the session.
@@ -476,7 +478,7 @@ It's the session `tui-do.assistant` (task slugs never have a dot), labelled `rol
 | `GET` | `/v0/assistant` | | `{ session, device }`: the running Assistant on this core (`null` if none), and this core's id |
 | `POST` | `/v0/assistant` | `{ fresh?, cols?, rows? }` | `{ session, device, started }`. Starts the Assistant, or answers with the running one (`started: false`). `fresh` ends a running one and starts a new conversation. Only on the home: elsewhere `409 { error, home }`. |
 
-Its MCP server (`tui-do-core mcp`, which sees `TUI_DO_SESSION=tui-do.assistant`) lists seven more tools, and sends their calls to `POST /v0/mcp/call` with `assistant: true`. The home core runs them only for its own token, so neither paired clients nor other machines' agents can:
+Its MCP server (`tui-do-core mcp`, which sees `TUI_DO_SESSION=tui-do.assistant`) lists seven more tools, and sends their calls to `POST /v0/mcp/call` with `assistant: true`. The home core runs them only for its own token, so neither paired clients nor other machines' agents can (but for `start_agent`, see [MCP](#mcp-for-coding-agents)):
 
 - `list_machines`: the home and the fleet's machines, with whether each is online.
 - `list_sessions { machine? }`: the live sessions on every machine (the Assistant's own left out), with their task, a worker's title, and the agent's state and question.
