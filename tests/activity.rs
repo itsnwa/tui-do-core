@@ -1,6 +1,7 @@
 //! What a task shows, across two real cores: a home with the tasks, and a
 //! machine in its fleet with the task's agent session.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -44,8 +45,15 @@ impl Core {
         std::fs::write(core_dir.join("token"), TOKEN).expect("writes the token");
         let fleet = json!({ "generation": 1, "devices": devices });
         std::fs::write(core_dir.join("fleet.json"), fleet.to_string()).expect("writes the fleet");
+        // The login shell agents are started in: it shows what's typed, and
+        // never runs it
+        let shell = root.join("shell");
+        std::fs::write(&shell, "#!/bin/sh\nprintf '$ '\nexec cat\n").expect("writes the shell");
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755))
+            .expect("makes the shell run");
         let process = Command::new(BINARY)
             .env("HOME", &root)
+            .env("SHELL", &shell)
             .env("TUI_DO_CORE_DIR", &core_dir)
             .env("TUI_DO_CORE_ADDR", format!("127.0.0.1:{port}"))
             .env_remove("XPC_SERVICE_NAME")
@@ -204,4 +212,115 @@ async fn a_task_should_show_what_its_agent_on_another_machine_needs() {
     let done = json!({ "state": "completed" });
     home.call("PATCH", &format!("/v0/tasks/{slug}"), done).await;
     assert!(home.shows(&slug, "done").await.is_some());
+}
+
+/// `tui-do` as the agent in a session runs it, its output in a file.
+async fn tui_do(machine: &Core, session: &str, args: &str) -> String {
+    let out = machine.root.join(format!("{}.out", uuid::Uuid::new_v4()));
+    let typed = format!(
+        "\"$TUI_DO_CORE_EXE\" cli {args} > {out}.part 2>&1; mv {out}.part {out}\n",
+        out = out.display()
+    );
+    let input = format!("{}/v0/sessions/{session}/input", machine.address);
+    let sent = machine.client.post(input).bearer_auth(TOKEN);
+    let sent = sent.json(&json!({ "data": typed })).send().await;
+    assert!(sent.is_ok_and(|res| res.status().is_success()));
+    assert!(
+        eventually(async || out.exists()).await,
+        "no answer to {args}"
+    );
+    std::fs::read_to_string(out).expect("reads the output")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_should_start_another_task_in_that_tasks_own_session() {
+    let machine = Core::start(json!([])).await;
+    let home = Core::start(json!([{
+        "id": "machine",
+        "name": "Machine",
+        "address": machine.address,
+        "token": TOKEN,
+        "mcpToken": "runner-token",
+        "platform": "",
+        "addedAt": "",
+    }]))
+    .await;
+    let workspace = home.root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("creates the workspace");
+    let path = json!({ "path": workspace.to_string_lossy() });
+    home.call("PUT", "/v0/workspace", path).await;
+    let link = json!({
+        "address": home.address, "token": "runner-token", "id": "home", "name": "Home",
+        "generation": 1,
+    });
+    let linked = machine
+        .client
+        .put(format!("{}/v0/fleet/home", machine.address))
+        .bearer_auth(TOKEN)
+        .json(&link)
+        .send()
+        .await
+        .expect("links the home");
+    assert!(linked.status().is_success(), "{}", linked.status());
+
+    // A project on the machine, with two tasks; an agent is on the first
+    let folder = machine.root.join("code");
+    std::fs::create_dir_all(&folder).expect("creates the project's folder");
+    let project = json!({
+        "title": "Code", "directory": folder.to_string_lossy(), "machine": "machine",
+    });
+    home.call("POST", "/v0/projects", project).await;
+    let mut tasks = Vec::new();
+    for title in ["First", "Next"] {
+        let new = json!({ "title": title, "project": "code" });
+        tasks.push(home.call("POST", "/v0/tasks", new).await);
+    }
+    let text = |task: &Value, key: &str| task[key].as_str().expect("text").to_string();
+    let (first, next) = (text(&tasks[0], "slug"), text(&tasks[1], "slug"));
+    let (first_id, next_id) = (text(&tasks[0], "id"), text(&tasks[1], "id"));
+    let session = json!({ "id": first, "argv": ["/bin/sh"], "agent": "codex" });
+    machine.call("POST", "/v0/sessions", session).await;
+
+    // Started the usual way, the next task is left alone
+    let refused = tui_do(&machine, &first, &format!("start {next_id}")).await;
+    assert!(refused.contains("OTHER_TASKS_TERMINAL"), "{refused}");
+    assert!(
+        refused.contains(&format!("start-agent {next_id}")),
+        "{refused}"
+    );
+    assert!(home.shows(&next, "not-started").await.is_some());
+
+    // Its own agent gets it, the same kind, in the project's folder
+    let started = tui_do(&machine, &first, &format!("start-agent {next_id}")).await;
+    assert!(
+        started.starts_with(&format!("Started codex on {next_id} — Next")),
+        "{started}"
+    );
+    let typed = eventually(async || {
+        let path = format!("/v0/sessions/{next}/snapshot");
+        let screen = machine.request("GET", &path, None).await;
+        screen.is_ok_and(|s| {
+            let data = s["data"].as_str().unwrap_or_default().replace("\r\n", "");
+            data.contains("codex") && data.contains("Start working on task")
+        })
+    })
+    .await;
+    assert!(typed, "the agent's command wasn't typed");
+    let task = home
+        .request("GET", &format!("/v0/tasks/{next}"), None)
+        .await;
+    assert_eq!(task.expect("the task")["state"], "in-progress");
+
+    // Once is enough, and its own task has this terminal already
+    let again = tui_do(&machine, &first, &format!("start-agent {next_id}")).await;
+    assert!(again.contains("already has a running terminal"), "{again}");
+    let own = tui_do(&machine, &first, &format!("start-agent {first_id}")).await;
+    assert!(own.contains("already that task's"), "{own}");
+
+    // The user can still have it here
+    let here = tui_do(&machine, &first, &format!("start {next_id} --here")).await;
+    assert!(
+        here.starts_with(&format!("Task {next_id} [in-progress]")),
+        "{here}"
+    );
 }

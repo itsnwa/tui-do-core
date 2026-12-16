@@ -98,6 +98,13 @@ pub fn run(args: &[String], core_dir: &Path, default_addr: &str) -> anyhow::Resu
             {
                 bail!("{err}");
             }
+            // Which task's terminal this is: another task gets its own
+            if matches!(tool, "start_task" | "start_agent")
+                && arguments.remove("here").is_none()
+                && let Some(session) = crate::hooks::own_session()
+            {
+                arguments.insert("from_session".into(), session.into());
+            }
             let token = std::fs::read_to_string(core_dir.join("token"))
                 .context("tui-do-core isn't set up (no token); start the core first")?;
             let endpoint = std::fs::read_to_string(core_dir.join("endpoint"))
@@ -410,14 +417,17 @@ fn parse_bool(value: &str, flag: &str) -> anyhow::Result<bool> {
 
 fn parse_start(args: &[String]) -> anyhow::Result<JsonObject> {
     let p = FlagParser::parse(args, &["project", "p"])?;
-    p.ensure_known(&["project", "p"])?;
+    p.ensure_known(&["project", "p", "here"])?;
     let task_id = p
         .positionals
         .first()
         .cloned()
-        .context("usage: tui-do start <task-id> [--project <slug>]")?;
+        .context("usage: tui-do start <task-id> [--project <slug>] [--here]")?;
     let mut obj = JsonObject::new();
     obj.insert("task_id".into(), task_id.into());
+    if p.flag(&["here"]) {
+        obj.insert("here".into(), true.into());
+    }
     if let Some(project) = p.value(&["project", "p"])? {
         obj.insert("expected_project".into(), project.into());
     }
@@ -1009,7 +1019,7 @@ fn parse_weekly(args: &[String]) -> anyhow::Result<(&'static str, JsonObject)> {
     }
 }
 
-// --- Assistant command parsers ---
+// --- session and fleet command parsers (the Assistant's, but for start-agent) ---
 
 fn parse_sessions(args: &[String]) -> anyhow::Result<JsonObject> {
     let p = FlagParser::parse(args, &["machine", "m"])?;
@@ -1177,8 +1187,13 @@ fn format_result(tool: &str, value: &Json) -> String {
         }
         return out.trim_end().to_string();
     }
+    if value.get("warning").and_then(Json::as_str) == Some("OTHER_TASKS_TERMINAL") {
+        // The message, which follows as the error, says it all
+        return String::new();
+    }
     match tool {
         "start_task" => format_started_task(value),
+        "start_agent" => format_started_agent(value),
         "get_task" => format_task_detail(value),
         "list_tasks" => format_task_list(value),
         "update_plan" => {
@@ -1267,6 +1282,21 @@ fn format_result(tool: &str, value: &Json) -> String {
             }
         }
         _ => serde_json::to_string_pretty(value).unwrap_or_default(),
+    }
+}
+
+fn format_started_agent(value: &Json) -> String {
+    let task = &value["task"];
+    let what = format!("{} — {}", s(task, "id"), s(task, "title"));
+    let agent = match s(&value["session"], "agent") {
+        "" => "an agent",
+        agent => agent,
+    };
+    let machine = s(value, "machine");
+    if value["started"] == true {
+        format!("Started {agent} on {what}, in the task's own terminal on {machine}.")
+    } else {
+        format!("{what} already has a running terminal on {machine}; nothing was started.")
     }
 }
 
@@ -1507,6 +1537,7 @@ Usage:
 
 Task workflow:
   start <id> [--project <slug>]           Start a task and print description, attachments, and plan
+  start-agent <id>                        Start an agent on another task, in that task's own terminal
   plan <id> [<text> | --file <p> | stdin] Replace the task's plan document
   complete <id> [<summary> | --file | stdin] Complete a task with a required summary
   task <id-or-slug>                       Show task details (and completion summary if completed)
@@ -1535,8 +1566,6 @@ Assistant commands:
   sessions [--machine <id-or-name>]       List live agent sessions
   read-session <id> [--machine <m>] [--lines <n>]
                                           Read a session's screen
-  start-agent <task-id> [--machine <m>] [--agent claude|codex|gemini]
-                                          Start an agent on a task
   start-session --name <t> --prompt <p> [--machine <m>] [--folder <path>]
                                           Start a freeform agent session
   folders [--machine <m>] [--path <p>]    List folders and git repos
@@ -1558,9 +1587,11 @@ Global options:
 fn command_help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "start" => {
-            "Usage: tui-do start <task-id> [--project <expected-slug>] [--json]\n\n\
+            "Usage: tui-do start <task-id> [--project <expected-slug>] [--here] [--json]\n\n\
              Mark a task in-progress and print its description, attachments, and plan.\n\
-             Bare numbers resolve to the current year (e.g. 029 -> 26-029).\n"
+             Bare numbers resolve to the current year (e.g. 029 -> 26-029).\n\n\
+             In another task's terminal nothing is started: use `tui-do start-agent` to give\n\
+             the task its own, or --here if the user wants it done in this one.\n"
         }
         "plan" => {
             "Usage: tui-do plan <task-id> [<content> | --file <path> | --stdin] [--json]\n\n\
@@ -1657,7 +1688,11 @@ fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: tui-do read-session <session-id> [--machine <id-or-name>] [--lines <n>] [--json]\n"
         }
         "start-agent" => {
-            "Usage: tui-do start-agent <task-id> [--machine <m>] [--agent claude|codex|gemini] [--model <m>] [--effort <e>] [--permission-mode default|plan] [--json]\n"
+            "Usage: tui-do start-agent <task-id> [--machine <m>] [--agent claude|codex|gemini] [--model <m>] [--effort <e>] [--permission-mode default|plan] [--json]\n\n\
+             Start a coding agent on a task, in the task's own terminal on its machine, and leave\n\
+             the work to it. It's asked to start working on the task and knows only what the task\n\
+             says, so put what it needs in the task's description first (`tui-do update`).\n\
+             Without --agent it's the same kind of agent as the one running this.\n"
         }
         "start-session" => {
             "Usage: tui-do start-session --name <title> --prompt <text> [--machine <m>] [--folder <path>] [--agent <a>] [--model <m>] [--effort <e>] [--permission-mode default|plan] [--json]\n"
@@ -1693,6 +1728,31 @@ mod tests {
         assert!(!json);
         assert_eq!(arguments["task_id"], "1393");
         assert_eq!(arguments["expected_project"], "tui-do");
+    }
+
+    #[test]
+    fn start_should_take_here() {
+        let action = parse(&args(&["start", "1393", "--here"]), false).expect("parse");
+        let Action::Call { arguments, .. } = action else {
+            panic!("expected Call");
+        };
+        assert_eq!(arguments["here"], true);
+    }
+
+    #[test]
+    fn a_started_agent_should_be_told_in_a_line() {
+        let mut started = json!({
+            "session": { "id": "next", "agent": "codex" },
+            "machine": "cube",
+            "task": { "id": "26-002", "title": "Next" },
+            "started": true,
+        });
+        assert_eq!(
+            format_result("start_agent", &started),
+            "Started codex on 26-002 — Next, in the task's own terminal on cube."
+        );
+        started["started"] = false.into();
+        assert!(format_result("start_agent", &started).contains("already has a running terminal"));
     }
 
     #[test]
@@ -1819,8 +1879,9 @@ mod tests {
     fn assistant_help_should_include_fleet_commands_only_when_assistant() {
         let normal = top_help(false);
         let assistant = top_help(true);
-        assert!(!normal.contains("start-agent"));
-        assert!(assistant.contains("start-agent"));
+        assert!(normal.contains("start-agent"));
+        assert!(!normal.contains("start-session"));
+        assert!(assistant.contains("start-session"));
         assert!(assistant.contains("setup-project"));
     }
 

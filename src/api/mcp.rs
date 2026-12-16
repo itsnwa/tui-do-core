@@ -63,6 +63,12 @@ async fn forwarded_call(
         };
         return Json(outcome).into_response();
     }
+    if call.name == "start_agent" && state.config.get().is_home() {
+        // From a task's own agent, here or on a runner. Scheduling a task
+        // can start one just the same, so it's nothing new it may do
+        let outcome = super::assistant::start_agent_from_task(&state, call.arguments).await;
+        return Json(outcome).into_response();
+    }
     let outcome = run_call(
         Arc::clone(&state.workspace),
         Arc::clone(&state.sessions),

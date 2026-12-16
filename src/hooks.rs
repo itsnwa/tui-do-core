@@ -382,6 +382,14 @@ fn in_its_session() -> bool {
     }
 }
 
+/// The session this process runs in, if it's in one: a task's slug, or the
+/// id of a session that isn't on a task.
+pub fn own_session() -> Option<String> {
+    std::env::var(SESSION_ENV)
+        .ok()
+        .filter(|id| !id.is_empty() && in_its_session())
+}
+
 /// Whether `ancestor` is this process or one it descends from. True also
 /// when the system won't say whose child a process is: better a report too
 /// many than none.

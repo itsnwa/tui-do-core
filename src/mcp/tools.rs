@@ -677,6 +677,31 @@ impl Args {
     }
 }
 
+/// What `start_task` answers in the terminal of another task: that the task
+/// should get its own. None when `session` is the task's, or no task's (the
+/// Assistant, a shell).
+fn other_tasks_session(ws: &Workspace, session: &str, reference: &str) -> Option<Json> {
+    let wanted = ws.find_task(reference).ok().flatten()?;
+    if wanted == session {
+        return None;
+    }
+    let (here, wanted) = (
+        ws.get_task(session).ok()?.task,
+        ws.get_task(&wanted).ok()?.task,
+    );
+    Some(json!({
+        "warning": "OTHER_TASKS_TERMINAL",
+        "message": format!(
+            "Nothing was started: this terminal belongs to task {} \"{}\", and {} \"{}\" gets its own.\n\
+             Run `tui-do start-agent {}` to start an agent on it in its own terminal, and leave the work to that agent.\n\
+             Only if the user asked for it to be done in this terminal, run `tui-do start {} --here`.",
+            here.id, here.title, wanted.id, wanted.title, wanted.id, wanted.id
+        ),
+        "task": { "id": wanted.id, "title": wanted.title, "project": wanted.project },
+        "terminal": { "id": here.id, "title": here.title },
+    }))
+}
+
 fn to_json(value: impl serde::Serialize) -> Result<Json, Error> {
     serde_json::to_value(value).map_err(|e| Error::Io(e.into()))
 }
@@ -695,6 +720,12 @@ pub fn call(
     let result = match name {
         "start_task" => {
             let reference = args.req("task_id")?;
+            if let Some(elsewhere) = args
+                .opt("from_session")
+                .and_then(|session| other_tasks_session(ws, &session, &reference))
+            {
+                return Ok(elsewhere);
+            }
             let result = ws.start_task(&reference, args.opt("expected_project").as_deref());
             if let (Ok(started), Some(link)) = (&result, caller)
                 && started["status"] == "started"
@@ -926,6 +957,45 @@ mod tests {
             let raise = json!({ "slug": task["slug"], "autostart": autostart });
             assert!(call("update_task", raise).is_err(), "{autostart}");
         }
+        std::fs::remove_dir_all(root).expect("clean up");
+    }
+
+    #[test]
+    fn a_task_should_not_start_in_another_tasks_terminal() {
+        let root = std::env::temp_dir().join(format!("tui-do-mcp-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::open(root.clone()).expect("open");
+        let sessions = TaskSessions::new(root.join("sessions"));
+        let add = |title: &str| {
+            let new = CreateTask {
+                title: title.into(),
+                ..CreateTask::default()
+            };
+            ws.create_task(new).expect("create").task
+        };
+        let (here, next) = (add("Here"), add("Next"));
+        let start = |session: Option<&str>| {
+            let Json::Object(mut args) = json!({ "task_id": next.id }) else {
+                unreachable!()
+            };
+            if let Some(session) = session {
+                args.insert("from_session".into(), session.into());
+            }
+            call(&ws, &sessions, "start_task", args, None).expect("answered")
+        };
+        let state = || ws.get_task(&next.slug).expect("task").task.state;
+
+        let refused = start(Some(&here.slug));
+        assert_eq!(refused["warning"], "OTHER_TASKS_TERMINAL");
+        let message = refused["message"].as_str().expect("message");
+        assert!(message.contains(&format!("tui-do start-agent {}", next.id)));
+        assert_eq!(state(), "not-started");
+
+        // The Assistant's session, or one whose task is gone, is no task's
+        assert_eq!(start(Some("tui-do.assistant"))["status"], "started");
+        assert_eq!(start(Some("deleted-task"))["status"], "started");
+        assert_eq!(start(Some(&next.slug))["status"], "started");
+        assert_eq!(start(None)["status"], "started");
+        assert_eq!(state(), "in-progress");
         std::fs::remove_dir_all(root).expect("clean up");
     }
 
