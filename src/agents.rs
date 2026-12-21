@@ -5,6 +5,7 @@
 //! any legacy `tui-do` MCP server registration. Codex and Antigravity also get
 //! the hooks their sessions report their status with.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,6 +51,50 @@ fn home() -> anyhow::Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is not set")
+}
+
+/// Where agents' own installers and Homebrew put their commands. macOS runs
+/// the core through a login shell that isn't interactive, so it misses a
+/// folder added to PATH in `~/.zshrc`, as Claude Code's installer has the
+/// user do.
+fn install_dirs(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".local/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+    ]
+}
+
+/// `path` with the `dirs` it lacks added at the end, so what the user's own
+/// PATH finds comes first.
+fn path_with(path: &OsStr, dirs: &[PathBuf]) -> Option<OsString> {
+    // An empty PATH would split into one empty entry, the current folder
+    let mut entries: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|entry| !entry.as_os_str().is_empty())
+        .collect();
+    for dir in dirs {
+        if !entries.contains(dir) {
+            entries.push(dir.clone());
+        }
+    }
+    std::env::join_paths(entries).ok()
+}
+
+/// Add the folders agents are installed in to this process's PATH, so the
+/// core finds the same agents as the user's terminal.
+///
+/// # Safety
+///
+/// It changes the environment: no other thread may be running yet.
+pub unsafe fn extend_path() {
+    let Ok(home) = home() else {
+        return;
+    };
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(path) = path_with(&current, &install_dirs(&home)) {
+        // SAFETY: the caller has no other thread running
+        unsafe { std::env::set_var("PATH", path) };
+    }
 }
 
 fn installed(cli: &str) -> bool {
@@ -250,6 +295,19 @@ pub fn install_codex_hook(exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_with_should_add_only_missing_folders_after_the_users_own() {
+        let dirs = install_dirs(Path::new("/Users/me"));
+        assert_eq!(
+            path_with(OsStr::new("/opt/homebrew/bin:/usr/bin"), &dirs),
+            Some("/opt/homebrew/bin:/usr/bin:/Users/me/.local/bin:/usr/local/bin".into())
+        );
+        assert_eq!(
+            path_with(OsStr::new(""), &dirs),
+            Some("/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin".into())
+        );
+    }
 
     #[test]
     fn write_section_should_replace_only_its_own_section() {
