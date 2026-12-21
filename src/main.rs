@@ -116,6 +116,11 @@ fn main() -> anyhow::Result<()> {
                 &health.to_string_lossy(),
             )
         }
+        None => {
+            // SAFETY: the runtime, and so any other thread, starts in `run`
+            unsafe { tui_do_core::agents::extend_path() };
+            run()
+        }
         _ => run(),
     }
 }
